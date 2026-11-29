@@ -130,6 +130,343 @@ body.calm-bg [data-gala-bg] .animate-twinkle:nth-of-type(n + 16) {
   display: none;
 }
 
+/* Globinho (mascote): braços e pernas rodam a partir do ombro e da anca, por isso
+   ficam sempre presos ao corpo. As coordenadas são as do desenho (viewBox 0 0 200 240). */
+.globinho .gl-body {
+  animation: gl-hop 1.6s ease-in-out infinite;
+  transform-box: view-box;
+  transform-origin: 100px 230px;
+}
+.globinho .gl-lid {
+  animation: gl-blink 4.2s infinite;
+  transform-box: fill-box;
+  transform-origin: center;
+}
+.globinho .gl-arm-l {
+  transform-box: view-box;
+  transform-origin: 50px 118px;
+  animation: gl-sway-l 1.6s ease-in-out infinite;
+}
+.globinho .gl-arm-r {
+  transform-box: view-box;
+  transform-origin: 150px 118px;
+  animation: gl-wave 1.1s ease-in-out infinite;
+}
+.globinho .gl-leg-l {
+  transform-box: view-box;
+  transform-origin: 84px 150px;
+  animation: gl-step-l 0.8s ease-in-out infinite;
+}
+.globinho .gl-leg-r {
+  transform-box: view-box;
+  transform-origin: 116px 150px;
+  animation: gl-step-r 0.8s ease-in-out infinite;
+}
+/* a puxar a cortina: braço direito esticado para cima, a dar esticões */
+.globinho.gl-pull .gl-arm-r {
+  animation: gl-pull 0.45s ease-in-out infinite;
+}
+.globinho.gl-pull .gl-body {
+  animation: gl-lean 0.45s ease-in-out infinite;
+}
+/* a celebrar: salta mais alto, com os dois braços no ar */
+.globinho.gl-cheer .gl-body {
+  animation: gl-cheer 0.9s ease-in-out infinite;
+}
+.globinho.gl-cheer .gl-arm-l {
+  animation: gl-cheer-l 0.45s ease-in-out infinite;
+}
+.globinho.gl-cheer .gl-arm-r {
+  animation: gl-cheer-r 0.45s ease-in-out infinite;
+}
+/* a andar, a passo calmo: braços a balançar */
+.globinho.gl-walk .gl-body {
+  animation: gl-hop 0.95s ease-in-out infinite;
+}
+.globinho.gl-walk .gl-arm-r {
+  animation: gl-swing-r 0.95s ease-in-out infinite;
+}
+.globinho.gl-walk .gl-arm-l {
+  animation: gl-swing-l 0.95s ease-in-out infinite;
+}
+.globinho.gl-walk .gl-leg-l,
+.globinho.gl-walk .gl-leg-r {
+  animation-duration: 0.95s;
+}
+/* parado: braços em baixo, a respirar */
+.globinho.gl-idle .gl-body,
+.globinho.gl-sleep .gl-body {
+  animation: gl-breathe 2.4s ease-in-out infinite;
+}
+.globinho.gl-idle .gl-arm-r,
+.globinho.gl-sleep .gl-arm-r,
+.globinho.gl-no .gl-arm-l {
+  animation: none;
+  transform: rotate(55deg);
+}
+.globinho.gl-idle .gl-arm-l,
+.globinho.gl-sleep .gl-arm-l {
+  animation: none;
+  transform: rotate(-55deg);
+}
+.globinho.gl-no .gl-arm-l {
+  transform: rotate(-55deg);
+}
+.globinho.gl-idle .gl-leg-l,
+.globinho.gl-idle .gl-leg-r,
+.globinho.gl-sleep .gl-leg-l,
+.globinho.gl-sleep .gl-leg-r,
+.globinho.gl-no .gl-leg-l,
+.globinho.gl-no .gl-leg-r {
+  animation: none;
+}
+/* a dormir: olhos fechados e respiração lenta */
+.globinho.gl-sleep .gl-lid {
+  animation: none;
+  transform: scaleY(1);
+}
+.globinho.gl-sleep .gl-body {
+  animation-duration: 3.4s;
+}
+/* "Zzz" a subir e a desaparecer, enquanto o Globinho dorme */
+.zzz {
+  opacity: 0;
+  animation: zzz 2.4s ease-out infinite;
+}
+@keyframes zzz {
+  0% {
+    opacity: 0;
+    transform: translate(0, 6px) scale(0.7);
+  }
+  25% {
+    opacity: 1;
+  }
+  100% {
+    opacity: 0;
+    transform: translate(10px, -22px) scale(1.15);
+  }
+}
+/* sentado a dormir: pernas esticadas à frente, braços em baixo, olhos fechados */
+.globinho .gl-yawn-mouth {
+  display: none;
+}
+.globinho.gl-sit .gl-leg-l,
+.globinho.gl-sit .gl-leg-r {
+  animation: none;
+  transform: rotate(-80deg);
+}
+.globinho.gl-sit .gl-arm-r {
+  animation: none;
+  transform: rotate(55deg);
+}
+.globinho.gl-sit .gl-arm-l {
+  animation: none;
+  transform: rotate(-55deg);
+}
+.globinho.gl-sit .gl-lid,
+.globinho.gl-yawn .gl-lid {
+  animation: none;
+  transform: scaleY(1);
+}
+.globinho.gl-sit .gl-body {
+  animation: gl-breathe 3.4s ease-in-out infinite;
+}
+/* a bocejar e a espreguiçar-se: braços no ar e boca aberta */
+.globinho.gl-yawn .gl-smile {
+  display: none;
+}
+.globinho.gl-yawn .gl-yawn-mouth {
+  display: inline;
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: gl-yawn-mouth 2.2s ease-in-out infinite;
+}
+.globinho.gl-yawn .gl-arm-l {
+  animation: none;
+  transform: rotate(75deg);
+}
+.globinho.gl-yawn .gl-arm-r {
+  animation: none;
+  transform: rotate(-75deg);
+}
+.globinho.gl-yawn .gl-leg-l,
+.globinho.gl-yawn .gl-leg-r {
+  animation: none;
+}
+.globinho.gl-yawn .gl-body {
+  animation: gl-stretch 2.2s ease-in-out infinite;
+}
+@keyframes gl-yawn-mouth {
+  0%,
+  100% {
+    transform: scale(0.6, 0.5);
+  }
+  50% {
+    transform: scale(1.15, 1.35);
+  }
+}
+@keyframes gl-stretch {
+  0%,
+  100% {
+    transform: scale(1, 1);
+  }
+  50% {
+    transform: scale(0.97, 1.05) translateY(-4px);
+  }
+}
+/* "ainda não!": abana o corpo e o dedo */
+.globinho.gl-no .gl-body {
+  animation: gl-shake 0.5s ease-in-out infinite;
+}
+.globinho.gl-no .gl-arm-r {
+  animation: gl-wag 0.35s ease-in-out infinite;
+}
+@keyframes gl-swing-r {
+  0%,
+  100% {
+    transform: rotate(65deg);
+  }
+  50% {
+    transform: rotate(35deg);
+  }
+}
+@keyframes gl-swing-l {
+  0%,
+  100% {
+    transform: rotate(-35deg);
+  }
+  50% {
+    transform: rotate(-65deg);
+  }
+}
+@keyframes gl-breathe {
+  0%,
+  100% {
+    transform: scale(1, 1);
+  }
+  50% {
+    transform: scale(1.03, 0.97);
+  }
+}
+@keyframes gl-shake {
+  0%,
+  100% {
+    transform: rotate(-6deg);
+  }
+  50% {
+    transform: rotate(6deg);
+  }
+}
+@keyframes gl-wag {
+  0%,
+  100% {
+    transform: rotate(-100deg);
+  }
+  50% {
+    transform: rotate(-70deg);
+  }
+}
+@keyframes gl-hop {
+  0%,
+  100% {
+    transform: translateY(0);
+  }
+  50% {
+    transform: translateY(-7px);
+  }
+}
+@keyframes gl-blink {
+  0%,
+  92%,
+  100% {
+    transform: scaleY(0);
+  }
+  95% {
+    transform: scaleY(1);
+  }
+}
+@keyframes gl-wave {
+  0%,
+  100% {
+    transform: rotate(-70deg);
+  }
+  50% {
+    transform: rotate(-20deg);
+  }
+}
+@keyframes gl-sway-l {
+  0%,
+  100% {
+    transform: rotate(6deg);
+  }
+  50% {
+    transform: rotate(-6deg);
+  }
+}
+@keyframes gl-step-l {
+  0%,
+  100% {
+    transform: rotate(6deg);
+  }
+  50% {
+    transform: rotate(-6deg);
+  }
+}
+@keyframes gl-step-r {
+  0%,
+  100% {
+    transform: rotate(-6deg);
+  }
+  50% {
+    transform: rotate(6deg);
+  }
+}
+@keyframes gl-pull {
+  0%,
+  100% {
+    transform: rotate(-110deg);
+  }
+  50% {
+    transform: rotate(-80deg);
+  }
+}
+@keyframes gl-lean {
+  0%,
+  100% {
+    transform: rotate(4deg) translateY(0);
+  }
+  50% {
+    transform: rotate(8deg) translateY(3px);
+  }
+}
+@keyframes gl-cheer {
+  0%,
+  100% {
+    transform: translateY(0);
+  }
+  40% {
+    transform: translateY(-22px);
+  }
+}
+@keyframes gl-cheer-l {
+  0%,
+  100% {
+    transform: rotate(60deg);
+  }
+  50% {
+    transform: rotate(80deg);
+  }
+}
+@keyframes gl-cheer-r {
+  0%,
+  100% {
+    transform: rotate(-60deg);
+  }
+  50% {
+    transform: rotate(-80deg);
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
   *,
   *::before,

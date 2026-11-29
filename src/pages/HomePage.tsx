@@ -1,9 +1,10 @@
 import { motion } from 'framer-motion'
 import { ArrowRight, CalendarClock, EyeOff, Hash, Lock, MousePointerClick, PartyPopper, ShieldCheck, Trophy as TrophyIcon, Vote } from 'lucide-react'
 import { Link } from 'react-router-dom'
-import { usePath } from '../api/ApiContext'
+import { useApi, usePath } from '../api/ApiContext'
 import type { Category, PublicState } from '../api/types'
 import { CategoryMedallion } from '../components/ui/CategoryIcon'
+import { MascotStage } from '../components/ui/MascotStage'
 import { Countdown } from '../components/ui/Countdown'
 import { FullPageLoader } from '../components/ui/Feedback'
 import { Trophy } from '../components/ui/Trophy'
@@ -35,8 +36,25 @@ export function HomePage() {
 
 // -------------------------------------------------------------------- hero --
 
+/** marca guardada no browser (sem armazenamento: falso) */
+const readFlag = (key: string) => {
+  try {
+    return localStorage.getItem(key) === '1'
+  } catch {
+    return false
+  }
+}
+
+/** "2 de dezembro" (hora de Portugal) */
+const dayMonth = (iso: string) => new Intl.DateTimeFormat('pt-PT', { day: 'numeric', month: 'long', timeZone: 'Europe/Lisbon' }).format(new Date(iso))
+
 function Hero({ state, offset, onPhaseChange }: { state: PublicState; offset: number; onPhaseChange: () => void }) {
   const path = usePath()
+  const { isDemo } = useApi()
+  // demonstração: a cena do Globinho repete sempre, para se poder ver as vezes que se quiser
+  // (para testar o comportamento real, uma vez por aparelho, basta pôr no browser
+  // localStorage["globos-cvp-globinho-como-real"] = "1")
+  const replay = isDemo && !readFlag('globos-cvp-globinho-como-real')
   const s = state
 
   const status = (() => {
@@ -118,13 +136,44 @@ function Hero({ state, offset, onPhaseChange }: { state: PublicState; offset: nu
         <div className="eyebrow mb-4 whitespace-pre-line leading-relaxed">{status.label}</div>
         {status.target && <Countdown target={status.target} offset={offset} onDone={onPhaseChange} />}
         {status.note && <p className="mt-4 text-xs text-gold-100/50">{status.note}</p>}
-        {status.cta && (
-          <Link to={status.cta.to} className="btn-gold mt-16 w-full max-w-xs py-4 text-sm sm:mt-24 sm:w-auto sm:px-10">
-            <Vote className="h-5 w-5" />
-            {status.cta.text}
-            <ArrowRight className="h-4 w-4" />
-          </Link>
+        {/* entre a 1ª e a 2ª fase: o Globinho fecha a cortina por cima do botão (ainda não se vota) */}
+        {s.phase === 'counting' && (
+          <MascotStage mode="waiting" when={dayMonth(s.phase2_opens_at)} replay={replay}>
+            <span aria-disabled className="btn-gold w-full max-w-xs py-4 text-sm sm:px-10">
+              <Vote className="h-5 w-5" />
+              Votar na 2ª fase
+              <ArrowRight className="h-4 w-4" />
+            </span>
+          </MascotStage>
         )}
+        {/* 2ª fase terminada: o Globinho volta a fechar a cortina ("vemo-nos na gala") */}
+        {s.phase === 'awaiting_gala' && (
+          <MascotStage mode="ended" when={s.gala_at ? dayMonth(s.gala_at) : undefined} replay={replay}>
+            <span aria-disabled className="btn-gold w-full max-w-xs py-4 text-sm sm:px-10">
+              <Vote className="h-5 w-5" />
+              Votar na 2ª fase
+              <ArrowRight className="h-4 w-4" />
+            </span>
+          </MascotStage>
+        )}
+        {status.cta &&
+          (s.phase === 'phase2' || s.phase === 'results' ? (
+            // 2ª fase aberta: abre a cortina e aparece o botão de votar;
+            // resultados: grande final, abre a cortina e aparece "Ver vencedores"
+            <MascotStage mode={s.phase === 'phase2' ? 'open' : 'results'} when={dayMonth(s.phase2_opens_at)} replay={replay}>
+              <Link to={status.cta.to} className="btn-gold w-full max-w-xs py-4 text-sm sm:px-10">
+                <Vote className="h-5 w-5" />
+                {status.cta.text}
+                <ArrowRight className="h-4 w-4" />
+              </Link>
+            </MascotStage>
+          ) : (
+            <Link to={status.cta.to} className="btn-gold mt-16 w-full max-w-xs py-4 text-sm sm:mt-24 sm:w-auto sm:px-10">
+              <Vote className="h-5 w-5" />
+              {status.cta.text}
+              <ArrowRight className="h-4 w-4" />
+            </Link>
+          ))}
       </motion.div>
     </section>
   )

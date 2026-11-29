@@ -17,3 +17,19 @@ export function celebrate(intensity: 'soft' | 'grand' = 'soft') {
   }
   frame()
 }
+
+/** Fogo de artifício dourado: várias explosões em sítios diferentes do ecrã, durante ~3 s. */
+export function fireworks() {
+  if (window.matchMedia('(prefers-reduced-motion: reduce)').matches) return
+  const base = { colors: WITH_RED, ticks: 220, gravity: 0.7, scalar: 1, startVelocity: 32, spread: 360, disableForReducedMotion: true }
+  const bursts = [
+    { x: 0.25, y: 0.3 },
+    { x: 0.75, y: 0.25 },
+    { x: 0.5, y: 0.18 },
+    { x: 0.15, y: 0.45 },
+    { x: 0.85, y: 0.42 },
+    { x: 0.4, y: 0.35 },
+    { x: 0.62, y: 0.4 },
+  ]
+  bursts.forEach((origin, k) => window.setTimeout(() => confetti({ ...base, particleCount: 70, origin }), k * 420))
+}
