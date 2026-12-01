@@ -151,7 +151,7 @@ export type GalaData = { ok: true; rows: ResultRow[] } | { ok: false; error: 'ph
 
 /** Situação a resolver: empate no 1º lugar, pessoa em 1º em várias categorias, ou vencedor de um prémio secreto. */
 export interface WinnerIssue {
-  kind: 'tie' | 'multi' | 'secret'
+  kind: 'tie' | 'multi'
   category_id: string
   candidate_id: string | null
 }
