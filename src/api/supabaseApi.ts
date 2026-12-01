@@ -4,6 +4,8 @@ import type {
   Category,
   Candidate,
   EventSettings,
+  FinalistRow,
+  GalaData,
   ImportResult,
   Member,
   OpResult,
@@ -12,6 +14,8 @@ import type {
   PublicState,
   ResultRow,
   SubmitResult,
+  SuperOverview,
+  SuperSession,
   VotingApi,
   VotingSession,
 } from './types'
@@ -80,6 +84,66 @@ async function rpcOp(fn: string, args?: Record<string, unknown>): Promise<OpResu
   }
 }
 
+/**
+ * Sessão temporária da pessoa de fora (SuperAdmin), separada da sessão do painel:
+ * não fica guardada no navegador e termina ao sair do ecrã. Assim a palavra-passe é
+ * pedida sempre, mesmo que quem está no painel seja o próprio SuperAdmin.
+ */
+async function openSuperSession(user: string, password: string): Promise<{ ok: true; session: SuperSession } | { ok: false; error: string }> {
+  const headers = { apikey: anonKey!, 'Content-Type': 'application/json' }
+  let token: string
+  try {
+    const res = await fetch(`${url}/auth/v1/token?grant_type=password`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ email: adminLoginEmail(user), password }),
+    })
+    if (!res.ok) return { ok: false, error: 'Credenciais inválidas.' }
+    token = ((await res.json()) as { access_token: string }).access_token
+  } catch {
+    return { ok: false, error: 'Não foi possível contactar o servidor. Tente novamente.' }
+  }
+  const auth = { ...headers, Authorization: `Bearer ${token}` }
+  const call = async <T,>(fn: string, args: Record<string, unknown> = {}): Promise<T> => {
+    const res = await fetch(`${url}/rest/v1/rpc/${fn}`, { method: 'POST', headers: auth, body: JSON.stringify(args) })
+    if (!res.ok) {
+      const body = (await res.json().catch(() => ({}))) as { message?: string }
+      throw new Error(body.message || 'Ocorreu um erro.')
+    }
+    return (await res.json()) as T
+  }
+  const close = async () => {
+    // "local": termina só esta sessão (se o SuperAdmin também estiver no painel, continua lá)
+    await fetch(`${url}/auth/v1/logout?scope=local`, { method: 'POST', headers: auth }).catch(() => {})
+  }
+  try {
+    if (!(await call<boolean>('is_superadmin'))) {
+      await close()
+      return { ok: false, error: 'Esta conta não tem permissão de Super Admin.' }
+    }
+  } catch {
+    await close()
+    return { ok: false, error: 'Não foi possível confirmar a conta. Tente novamente.' }
+  }
+  const safe = async (p: Promise<SuperOverview>): Promise<SuperOverview> => {
+    try {
+      return await p
+    } catch (e) {
+      return { ok: false, error: (e as Error).message }
+    }
+  }
+  return {
+    ok: true,
+    session: {
+      overview: () => safe(call<SuperOverview>('superadmin_overview')),
+      setWinner: (categoryId, candidateId) => safe(call<SuperOverview>('superadmin_set_winner', { p_category: categoryId, p_candidate: candidateId })),
+      galaData: () => call<GalaData>('admin_gala_data').catch((e: Error) => ({ ok: false as const, error: e.message })),
+      publish: () => call<OpResult>('superadmin_publish_results').catch((e: Error) => ({ ok: false, error: e.message })),
+      close,
+    },
+  }
+}
+
 function op(error: PostgrestError | null): OpResult {
   return error ? { ok: false, error: friendly(error) } : { ok: true }
 }
@@ -134,7 +198,9 @@ export function createSupabaseApi(): VotingApi {
       finalistProposal: () => rpc<ProposalRow[]>('admin_finalist_proposal'),
       setFinalists: (selection) => rpcOp('admin_set_finalists', { p_selection: selection }),
       resetFinalists: () => rpcOp('admin_reset_finalists'),
-      setWinners: (categoryId, candidateIds) => rpcOp('admin_set_winners', { p_category: categoryId, p_candidates: candidateIds }),
+      listFinalists: () => rpc<FinalistRow[]>('admin_list_finalists'),
+      galaData: () => rpc<GalaData>('admin_gala_data'),
+      openSuper: (user, password) => openSuperSession(user, password),
       async updateSettings(patch: Partial<EventSettings>) {
         const { error } = await sb()
           .from('event_settings')

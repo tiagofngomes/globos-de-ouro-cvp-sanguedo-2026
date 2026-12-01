@@ -1,7 +1,7 @@
 import { AlertTriangle, CheckCircle2, Lock, PartyPopper, RotateCcw, Star } from 'lucide-react'
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import { useApi } from '../../api/ApiContext'
-import type { Candidate, Category, ProposalRow, ResultRow } from '../../api/types'
+import type { Candidate, Category, FinalistRow, ProposalRow } from '../../api/types'
 import { ResultsHidden } from '../../components/admin/ResultsHidden'
 import { AdminPageTitle, Panel, useAdmin } from '../../components/admin/AdminLayout'
 import { CategoryMedallion } from '../../components/ui/CategoryIcon'
@@ -27,7 +27,7 @@ export function FinalistsPage() {
   const [categories, setCategories] = useState<Category[] | null>(null)
   const [candidates, setCandidates] = useState<Candidate[]>([])
   const [proposal, setProposal] = useState<ProposalRow[]>([])
-  const [current, setCurrent] = useState<ResultRow[]>([])
+  const [current, setCurrent] = useState<FinalistRow[]>([])
   const [selection, setSelection] = useState<Record<string, string[]>>({})
   const [busy, setBusy] = useState(false)
   const [savingN, setSavingN] = useState(false)
@@ -46,7 +46,7 @@ export function FinalistsPage() {
     const sel: Record<string, string[]> = {}
     for (const p of prop) if (p.status === 'qualified') (sel[p.category_id] ??= []).push(p.candidate_id)
     setSelection(sel)
-    if (confirmed) setCurrent(await api.admin.results(2))
+    if (confirmed) setCurrent(await api.admin.listFinalists())
   }, [api, confirmed])
 
   useEffect(() => {

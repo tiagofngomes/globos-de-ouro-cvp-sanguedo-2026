@@ -73,6 +73,14 @@ create table if not exists public.admins (
   created_at timestamptz not null default now()
 );
 
+-- SuperAdmin: a conta da pessoa de fora, que resolve conflitos de vencedores
+-- (empates no 1º lugar e pessoas a ganhar mais do que uma categoria) sem que os
+-- administradores vejam os resultados da 2ª fase antes da gala.
+create table if not exists public.superadmins (
+  user_id    uuid primary key references auth.users (id) on delete cascade,
+  created_at timestamptz not null default now()
+);
+
 -- Configuração do evento (linha única).
 create table if not exists public.event_settings (
   id                     boolean primary key default true check (id),
@@ -123,11 +131,16 @@ begin
        or (now() at time zone 'Europe/Lisbon')::date < (new.gala_at at time zone 'Europe/Lisbon')::date then
       raise exception 'Os resultados só podem ser publicados a partir do dia da gala.' using errcode = 'P0001';
     end if;
-    if exists (select 1 from public.category_winners() w where w.tied and not w.decided) then
-      raise exception 'Há empates no 1.º lugar por decidir. Escolham o vencedor em Resultados (2ª fase) antes de publicar.' using errcode = 'P0001';
+    -- empates no 1º lugar ou alguém a ganhar mais do que uma categoria: a pessoa de fora resolve primeiro
+    if public.issues_count() > 0 then
+      raise exception 'Há uma situação a resolver antes da gala.' using errcode = 'P0001';
     end if;
     if exists (select 1 from public.categories k where k.active and k.kind = 'secret' and k.secret_winner is null) then
       raise exception 'Falta escrever o vencedor de um prémio secreto. Escrevam-no em Categorias antes de publicar.' using errcode = 'P0001';
+    end if;
+    -- só com a palavra-passe do SuperAdmin
+    if auth.uid() is not null and not public.is_superadmin() then
+      raise exception 'Só o Super Admin tem permissão para publicar os resultados.' using errcode = 'P0001';
     end if;
   end if;
   return new;
@@ -277,6 +290,7 @@ alter table public.finalists          enable row level security;
 alter table public.voting_sessions    enable row level security;
 alter table public.access_attempts    enable row level security;
 alter table public.category_eligible  enable row level security;
+alter table public.superadmins        enable row level security;
 
 drop policy if exists admins_self_read on public.admins;
 create policy admins_self_read on public.admins for select to authenticated using (user_id = auth.uid());
@@ -729,6 +743,8 @@ $$;
 -- (os administradores veem apenas a participação). Como a lista de códigos mostra
 -- quais já foram utilizados, ver os totais a mudar em tempo real permitiria
 -- adivinhar em quem um código votou.
+-- SURPRESA: os resultados da 2ª fase só ficam visíveis aos administradores depois de
+-- publicados (depois da gala). Até lá, nem quem gere o site sabe quem ganhou.
 create or replace function public.results_visible(p_phase integer)
 returns boolean
 language sql
@@ -738,15 +754,28 @@ set search_path = public
 as $$
   select case p_phase
            when 1 then now() > s.phase1_closes_at
-           when 2 then s.results_published or (s.phase2_closes_at is not null and now() > s.phase2_closes_at)
+           when 2 then s.results_published
            else false
          end
     from public.event_settings s
    where s.id
 $$;
 
--- Vencedor da 2ª fase por categoria (sempre um só). Sem empate: o mais votado. Com
--- empate no 1.º lugar: o escolhido pelos administradores (até decidirem, nenhum).
+-- A 2ª fase já terminou? (os vencedores já estão definidos pelos votos)
+create or replace function public.phase2_closed()
+returns boolean
+language sql
+stable
+security definer
+set search_path = public
+as $$
+  select s.results_published or (s.finalists_confirmed and s.phase2_closes_at is not null and now() > s.phase2_closes_at)
+    from public.event_settings s
+   where s.id
+$$;
+
+-- Vencedor da 2ª fase por categoria (sempre um só). Sem escolha: o mais votado. Com
+-- escolha da pessoa de fora (empate, ou para não haver ninguém com dois prémios): o escolhido.
 create or replace function public.category_winners()
 returns table (category_id uuid, candidate_id uuid, votes integer, is_winner boolean, tied boolean, decided boolean)
 language sql
@@ -772,41 +801,222 @@ as $$
     from r join m on m.category_id = r.category_id
 $$;
 
--- Escolha do vencedor (um só) numa categoria empatada no 1.º lugar.
-create or replace function public.admin_set_winners(p_category uuid, p_candidates jsonb)
+-- Os administradores já não escolhem vencedores (veriam os resultados): agora é a pessoa de fora.
+drop function if exists public.admin_set_winners(uuid, jsonb);
+
+-- Situações a resolver antes da gala (cada pessoa ganha no máximo uma categoria):
+--   'tie'    empate no 1º lugar ainda sem escolha;
+--   'multi'  a mesma pessoa em 1º lugar em mais do que uma categoria;
+--   'secret' quem ganha uma categoria votada é também o vencedor de um prémio secreto.
+-- Válvula de segurança: se for impossível (ex.: as mesmas pessoas finalistas em todas as
+-- categorias), a pessoa de fora pode aceitar a repetição escolhendo-a explicitamente em
+-- TODAS as categorias em causa. Basta uma dessas categorias não ter sido escolhida por ela
+-- (ex.: alguém que sobe e já ganha outra) para a situação aparecer logo.
+create or replace function public.winner_issues()
+returns table (kind text, category_id uuid, candidate_id uuid)
+language sql
+stable
+security definer
+set search_path = public
+as $$
+  with w as (select * from public.category_winners()),
+  wins as (select w.category_id, w.candidate_id, w.decided from w where w.is_winner),
+  ties as (select distinct w.category_id from w where w.tied and not w.decided),
+  multi as (select wins.candidate_id from wins group by wins.candidate_id having count(*) > 1 and not bool_and(wins.decided)),
+  secret as (
+    select wins.category_id, wins.candidate_id
+      from wins
+      join public.candidates c on c.id = wins.candidate_id
+     where not wins.decided
+       and exists (select 1 from public.categories k
+                    where k.active and k.kind = 'secret' and k.secret_winner is not null
+                      and public.normalize_name(k.secret_winner) = public.normalize_name(c.name))
+  )
+  select 'tie'::text, t.category_id, null::uuid from ties t
+  union all
+  select 'multi'::text, wins.category_id, wins.candidate_id from wins where wins.candidate_id in (select m.candidate_id from multi m)
+  union all
+  select 'secret'::text, s.category_id, s.candidate_id from secret s
+$$;
+
+-- Quantas situações há por resolver (cada empate, cada pessoa repetida, cada prémio secreto repetido).
+create or replace function public.issues_count()
+returns integer
+language sql
+stable
+security definer
+set search_path = public
+as $$
+  select ((select count(*) from public.winner_issues() i where i.kind = 'tie')
+        + (select count(distinct i.candidate_id) from public.winner_issues() i where i.kind = 'multi')
+        + (select count(*) from public.winner_issues() i where i.kind = 'secret'))::integer
+$$;
+
+create or replace function public.is_superadmin()
+returns boolean
+language sql
+stable
+security definer
+set search_path = public
+as $$
+  select exists (select 1 from public.superadmins where user_id = auth.uid())
+$$;
+
+create or replace function public.assert_superadmin()
+returns void
+language plpgsql
+stable
+security definer
+set search_path = public
+as $$
+begin
+  if not public.is_superadmin() then
+    raise exception 'Acesso reservado ao SuperAdmin' using errcode = '42501';
+  end if;
+end
+$$;
+
+-- Ecrã da pessoa de fora: categorias votadas com os finalistas e os votos, as situações
+-- por resolver e os prémios secretos. Só com a conta SuperAdmin, só depois do fecho
+-- da 2ª fase e antes da publicação.
+create or replace function public.superadmin_overview()
+returns jsonb
+language plpgsql
+stable
+security definer
+set search_path = public
+as $$
+declare
+  s public.event_settings;
+begin
+  perform public.assert_superadmin();
+  select * into s from public.event_settings where id;
+  if s.results_published then
+    return jsonb_build_object('ok', false, 'error', 'Os resultados já foram publicados.');
+  end if;
+  if not public.phase2_closed() then
+    return jsonb_build_object('ok', false, 'error', 'A 2ª fase ainda não terminou.');
+  end if;
+  return jsonb_build_object(
+    'ok', true,
+    'categories', coalesce((
+      select jsonb_agg(jsonb_build_object(
+               'category_id', k.id, 'name', k.name, 'kind', k.kind,
+               'decided', exists (select 1 from public.finalists f where f.category_id = k.id and f.declared_winner),
+               'finalists', (select coalesce(jsonb_agg(jsonb_build_object('candidate_id', w.candidate_id, 'name', c.name, 'votes', w.votes, 'is_winner', w.is_winner)
+                                                       order by w.votes desc, c.name), '[]'::jsonb)
+                               from public.category_winners() w
+                               join public.candidates c on c.id = w.candidate_id
+                              where w.category_id = k.id))
+             order by public.category_group(k.kind), k.sort_order)
+        from public.categories k
+       where k.active and k.kind in ('all', 'phase2')), '[]'::jsonb),
+    'issues', coalesce((select jsonb_agg(jsonb_build_object('kind', i.kind, 'category_id', i.category_id, 'candidate_id', i.candidate_id))
+                          from public.winner_issues() i), '[]'::jsonb),
+    'secrets', coalesce((select jsonb_agg(jsonb_build_object('category_id', k.id, 'name', k.name, 'winner', k.secret_winner) order by k.sort_order)
+                           from public.categories k where k.active and k.kind = 'secret'), '[]'::jsonb)
+  );
+end
+$$;
+
+-- A pessoa de fora escolhe o vencedor de uma categoria (qualquer finalista dela), ou
+-- volta ao mais votado (p_candidate nulo). Devolve o ecrã atualizado.
+create or replace function public.superadmin_set_winner(p_category uuid, p_candidate uuid)
 returns jsonb
 language plpgsql
 security definer
 set search_path = public
 as $$
+begin
+  perform public.assert_superadmin();
+  if (select results_published from public.event_settings where id) then
+    return jsonb_build_object('ok', false, 'error', 'Os resultados já foram publicados: os vencedores já não podem ser mudados.');
+  end if;
+  if not public.phase2_closed() then
+    return jsonb_build_object('ok', false, 'error', 'A 2ª fase ainda não terminou.');
+  end if;
+  if not exists (select 1 from public.categories where id = p_category and active and kind in ('all', 'phase2')) then
+    return jsonb_build_object('ok', false, 'error', 'Categoria inválida.');
+  end if;
+  if p_candidate is null then
+    update public.finalists set declared_winner = false where category_id = p_category and declared_winner;
+  else
+    if not exists (select 1 from public.finalists where category_id = p_category and candidate_id = p_candidate) then
+      return jsonb_build_object('ok', false, 'error', 'Esta pessoa não é finalista nesta categoria.');
+    end if;
+    update public.finalists set declared_winner = (candidate_id = p_candidate) where category_id = p_category;
+  end if;
+  return public.superadmin_overview();
+end
+$$;
+
+-- Dados da gala verdadeira: só a partir do dia da gala (hora de Lisboa) e sem situações
+-- por resolver. Antes disso, só o modo treino (com nomes à sorte).
+create or replace function public.admin_gala_data()
+returns jsonb
+language plpgsql
+stable
+security definer
+set search_path = public
+as $$
 declare
-  v_ids uuid[];
-  v_bad integer;
+  s public.event_settings;
 begin
   perform public.assert_admin();
-  if not public.results_visible(2) then
-    return jsonb_build_object('ok', false, 'error', 'A 2ª fase ainda não fechou.');
+  select * into s from public.event_settings where id;
+  if not public.phase2_closed() then
+    return jsonb_build_object('ok', false, 'error', 'phase2_open');
   end if;
-  if (select results_published from public.event_settings where id) then
-    return jsonb_build_object('ok', false, 'error', 'Os resultados já foram publicados: não é possível alterar os vencedores.');
+  if not s.results_published
+     and (s.gala_at is null or (now() at time zone 'Europe/Lisbon')::date < (s.gala_at at time zone 'Europe/Lisbon')::date) then
+    return jsonb_build_object('ok', false, 'error', 'before_gala');
   end if;
-  if not exists (select 1 from public.category_winners() w where w.category_id = p_category and w.tied) then
-    return jsonb_build_object('ok', false, 'error', 'Esta categoria não tem empate no 1.º lugar.');
+  if public.issues_count() > 0 then
+    return jsonb_build_object('ok', false, 'error', 'issues');
   end if;
-  select array_agg(distinct x.value::uuid) into v_ids from jsonb_array_elements_text(coalesce(p_candidates, '[]'::jsonb)) as x(value);
-  if v_ids is null or array_length(v_ids, 1) <> 1 then
-    return jsonb_build_object('ok', false, 'error', 'Escolha um único vencedor.');
+  -- antes da publicação, a gala verdadeira só abre com a palavra-passe do SuperAdmin
+  if not s.results_published and not public.is_superadmin() then
+    return jsonb_build_object('ok', false, 'error', 'superadmin');
   end if;
-  -- só os empatados no 1.º lugar podem ser escolhidos
-  select count(*) into v_bad from unnest(v_ids) as id
-   where id not in (select w.candidate_id from public.category_winners() w
-                     where w.category_id = p_category
-                       and w.votes = (select max(w2.votes) from public.category_winners() w2 where w2.category_id = p_category));
-  if v_bad > 0 then
-    return jsonb_build_object('ok', false, 'error', 'Só pode escolher entre os empatados no 1.º lugar.');
-  end if;
-  update public.finalists set declared_winner = (candidate_id = any(v_ids)) where category_id = p_category;
+  return jsonb_build_object('ok', true, 'rows', coalesce((
+    select jsonb_agg(jsonb_build_object('category_id', w.category_id, 'candidate_id', w.candidate_id, 'candidate_name', c.name,
+                                        'votes', w.votes, 'is_finalist', true, 'is_winner', w.is_winner))
+      from public.category_winners() w
+      join public.candidates c on c.id = w.candidate_id), '[]'::jsonb));
+end
+$$;
+
+-- O SuperAdmin publica os resultados (as mesmas regras: dia da gala, nada por resolver, prémios secretos escritos).
+create or replace function public.superadmin_publish_results()
+returns jsonb
+language plpgsql
+security definer
+set search_path = public
+as $$
+begin
+  perform public.assert_superadmin();
+  update public.event_settings set results_published = true, updated_at = now() where id;
   return jsonb_build_object('ok', true);
+exception when raise_exception then
+  return jsonb_build_object('ok', false, 'error', sqlerrm);
+end
+$$;
+
+-- Finalistas aprovados, sem votos (para a página Finalistas durante a 2ª fase e depois).
+create or replace function public.admin_list_finalists()
+returns table (category_id uuid, candidate_id uuid, candidate_name text)
+language plpgsql
+stable
+security definer
+set search_path = public
+as $$
+begin
+  perform public.assert_admin();
+  return query
+    select f.category_id, f.candidate_id, c.name
+      from public.finalists f
+      join public.candidates c on c.id = f.candidate_id
+     order by c.name;
 end
 $$;
 
@@ -852,10 +1062,11 @@ begin
     'categories_active', (select count(*) from public.categories where active),
     'finalists_count',   (select count(*) from public.finalists),
     'results_visible', jsonb_build_object('phase1', public.results_visible(1), 'phase2', public.results_visible(2)),
-    -- empates no 1.º lugar da 2ª fase ainda por decidir (só depois do fecho da 2ª fase)
-    'winner_ties', case when public.results_visible(2)
-                        then (select coalesce(jsonb_agg(distinct w.category_id), '[]'::jsonb) from public.category_winners() w where w.tied and not w.decided)
-                        else '[]'::jsonb end,
+    -- (antigo: os administradores escolhiam os empates; agora é a pessoa de fora)
+    'winner_ties', '[]'::jsonb,
+    -- a 2ª fase já terminou, e quantas situações há a resolver (só o número, sem nomes)
+    'phase2_closed', public.phase2_closed(),
+    'issues', case when public.phase2_closed() and not s.results_published then public.issues_count() else 0 end,
     -- prémios secretos ativos ainda sem o vencedor escrito (bloqueiam a gala e a publicação)
     'secret_missing', (select coalesce(jsonb_agg(k.id order by k.sort_order), '[]'::jsonb)
                          from public.categories k where k.active and k.kind = 'secret' and k.secret_winner is null),
@@ -1170,7 +1381,12 @@ grant execute on function public.admin_import_members(text[])         to authent
 grant execute on function public.admin_set_member_pin(uuid, text)     to authenticated;
 grant execute on function public.admin_import_candidates(text[])      to authenticated;
 grant execute on function public.admin_reset_votes(integer, text)     to authenticated;
-grant execute on function public.admin_set_winners(uuid, jsonb)        to authenticated;
+grant execute on function public.admin_gala_data()                    to authenticated;
+grant execute on function public.admin_list_finalists()               to authenticated;
+grant execute on function public.is_superadmin()                      to authenticated;
+grant execute on function public.superadmin_overview()                to authenticated;
+grant execute on function public.superadmin_set_winner(uuid, uuid)    to authenticated;
+grant execute on function public.superadmin_publish_results()         to authenticated;
 grant execute on function public.admin_list_members()                 to authenticated;
 grant execute on function public.admin_list_categories()              to authenticated;
 grant execute on function public.admin_set_eligible(uuid, jsonb)      to authenticated;
@@ -1181,6 +1397,10 @@ revoke execute on function public.results_visible(integer) from public, anon, au
 revoke execute on function public.category_winners() from public, anon, authenticated;
 revoke execute on function public.guard_results_publication() from public, anon, authenticated;
 revoke execute on function public.guard_categories() from public, anon, authenticated;
+revoke execute on function public.phase2_closed() from public, anon, authenticated;
+revoke execute on function public.winner_issues() from public, anon, authenticated;
+revoke execute on function public.issues_count() from public, anon, authenticated;
+revoke execute on function public.assert_superadmin() from public, anon, authenticated;
 
 -- -----------------------------------------------------------------------------
 -- Categorias iniciais

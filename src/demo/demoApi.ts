@@ -11,13 +11,17 @@ import type {
   Candidate,
   Category,
   EventSettings,
+  FinalistRow,
+  GalaData,
   Member,
   Phase,
   ProposalRow,
   PublicResults,
   PublicState,
   ResultRow,
+  SuperOverview,
   VotingApi,
+  WinnerIssue,
 } from '../api/types'
 import { DEMO_CANDIDATES, DEMO_CATEGORIES } from './data'
 
@@ -33,7 +37,7 @@ interface DemoState {
   voted: Record<string, number[]> // member_id → fases em que votou
   tallies: Record<string, number> // `${phase}|${category}|${candidate}` → votos
   finalists: Record<string, string[]> // category → candidatos
-  winners?: Record<string, string[]> // category → vencedor escolhido em caso de empate (um só)
+  winners?: Record<string, string[]> // category → vencedor escolhido pela pessoa de fora (um só)
   sessions: Record<string, { member_id: string; phase: 1 | 2; expires: number }>
 }
 
@@ -177,6 +181,9 @@ export function setDemoPhase(phase: Phase) {
     state.settings.finalists_confirmed_at = new Date().toISOString()
   }
   if ((phase === 'awaiting_gala' || phase === 'results') && !hasPhase2Votes()) simulatePhase2()
+  // na demonstração, a gala fica para hoje (para se poder experimentar a gala verdadeira)
+  if ((phase === 'awaiting_gala' || phase === 'results') && !isGalaDayReached(state.settings.gala_at, Date.now()))
+    state.settings.gala_at = new Date().toISOString()
   state.settings.results_published = phase === 'results'
   state.phase = phase
   save()
@@ -210,10 +217,13 @@ const candidateName = (id: string) => state.candidates.find((c) => c.id === id)?
 /** Como no servidor: os resultados de uma fase só ficam visíveis depois de essa fase fechar. */
 function resultsVisible(phase: 1 | 2) {
   if (phase === 1) return !['pre_voting', 'phase1'].includes(state.phase) && !(state.phase === 'paused' && !state.settings.finalists_confirmed)
-  return state.phase === 'awaiting_gala' || state.phase === 'results'
+  // SURPRESA: os resultados da 2ª fase só ficam visíveis depois de publicados
+  return state.phase === 'results'
 }
+/** A 2ª fase já terminou (os vencedores estão definidos pelos votos). */
+const phase2Closed = () => state.phase === 'awaiting_gala' || state.phase === 'results'
 
-/** Como no servidor: vencedores da 2ª fase por categoria (com a escolha dos administradores em caso de empate). */
+/** Como no servidor: vencedores da 2ª fase por categoria (com a escolha da pessoa de fora). */
 function categoryWinners(catId: string) {
   const fins = state.finalists[catId] ?? []
   const votes = (id: string) => state.tallies[`2|${catId}|${id}`] ?? 0
@@ -224,13 +234,91 @@ function categoryWinners(catId: string) {
   const tied = top.length > 1
   return { top, tied, decided, winners: decided ? chosen : tied ? [] : top }
 }
-function undecidedTies() {
-  return activeCategories()
-    .filter((c) => {
+/**
+ * Como no servidor (winner_issues): empates por decidir, pessoas em 1º lugar em mais do que
+ * uma categoria e vencedores de categorias que também ganham um prémio secreto. Uma repetição
+ * escolhida pela pessoa de fora em todas as categorias em causa fica aceite.
+ */
+function winnerIssues(): WinnerIssue[] {
+  const voted = votingCategories(2)
+  const wins = voted.flatMap((c) => {
+    const w = categoryWinners(c.id)
+    return w.winners.map((id) => ({ category_id: c.id, candidate_id: id, decided: w.decided }))
+  })
+  const out: WinnerIssue[] = []
+  for (const c of voted) {
+    const w = categoryWinners(c.id)
+    if (w.tied && !w.decided) out.push({ kind: 'tie', category_id: c.id, candidate_id: null })
+  }
+  const byPerson = new Map<string, typeof wins>()
+  for (const w of wins) byPerson.set(w.candidate_id, [...(byPerson.get(w.candidate_id) ?? []), w])
+  for (const list of byPerson.values())
+    if (list.length > 1 && !list.every((x) => x.decided))
+      list.forEach((x) => out.push({ kind: 'multi', category_id: x.category_id, candidate_id: x.candidate_id }))
+  const secretNames = activeCategories()
+    .filter((c) => kindOf(c) === 'secret' && c.secret_winner)
+    .map((c) => normalizeText(c.secret_winner!))
+  for (const w of wins)
+    if (!w.decided && secretNames.includes(normalizeText(candidateName(w.candidate_id))))
+      out.push({ kind: 'secret', category_id: w.category_id, candidate_id: w.candidate_id })
+  return out
+}
+function issuesCount() {
+  const list = winnerIssues()
+  return (
+    list.filter((i) => i.kind === 'tie').length +
+    new Set(list.filter((i) => i.kind === 'multi').map((i) => i.candidate_id)).size +
+    list.filter((i) => i.kind === 'secret').length
+  )
+}
+/** Como no servidor (admin_gala_data): antes da publicação, só o SuperAdmin abre a gala verdadeira. */
+function demoGalaData(superadmin: boolean): GalaData {
+  if (!phase2Closed()) return { ok: false, error: 'phase2_open' }
+  if (!state.settings.results_published && !isGalaDayReached(state.settings.gala_at, Date.now())) return { ok: false, error: 'before_gala' }
+  if (issuesCount() > 0) return { ok: false, error: 'issues' }
+  if (!state.settings.results_published && !superadmin) return { ok: false, error: 'superadmin' }
+  const rows: ResultRow[] = votingCategories(2).flatMap((cat) => {
+    const winners = categoryWinners(cat.id).winners
+    return (state.finalists[cat.id] ?? []).map((id) => ({
+      category_id: cat.id,
+      candidate_id: id,
+      candidate_name: candidateName(id),
+      votes: state.tallies[`2|${cat.id}|${id}`] ?? 0,
+      is_finalist: true,
+      is_winner: winners.includes(id),
+    }))
+  })
+  return { ok: true, rows }
+}
+/** Como no servidor: o que impede a publicação (antes de verificar quem publica). */
+function publishError(galaAt: string | null): string | null {
+  if (issuesCount() > 0) return 'Há uma situação a resolver antes da gala.'
+  if (secretMissing().length) return 'Falta escrever o vencedor de um prémio secreto. Escrevam-no em Categorias antes de publicar.'
+  if (!isGalaDayReached(galaAt, Date.now())) return 'Os resultados só podem ser publicados a partir do dia da gala.'
+  return null
+}
+function superOverview(): SuperOverview {
+  if (state.settings.results_published) return { ok: false, error: 'Os resultados já foram publicados.' }
+  if (!phase2Closed()) return { ok: false, error: 'A 2ª fase ainda não terminou.' }
+  return {
+    ok: true,
+    categories: votingCategories(2).map((c) => {
       const w = categoryWinners(c.id)
-      return w.tied && !w.decided
-    })
-    .map((c) => c.id)
+      return {
+        category_id: c.id,
+        name: c.name,
+        kind: kindOf(c),
+        decided: w.decided,
+        finalists: (state.finalists[c.id] ?? [])
+          .map((id) => ({ candidate_id: id, name: candidateName(id), votes: state.tallies[`2|${c.id}|${id}`] ?? 0, is_winner: w.winners.includes(id) }))
+          .sort((a, b) => b.votes - a.votes || a.name.localeCompare(b.name, 'pt')),
+      }
+    }),
+    issues: winnerIssues(),
+    secrets: activeCategories()
+      .filter((c) => kindOf(c) === 'secret')
+      .map((c) => ({ category_id: c.id, name: c.name, winner: c.secret_winner ?? null })),
+  }
 }
 
 function hasPhase2Votes() {
@@ -419,7 +507,9 @@ export function createDemoApi(): VotingApi {
           categories_active: activeCategories().length,
           finalists_count: Object.values(state.finalists).flat().length,
           results_visible: { phase1: resultsVisible(1), phase2: resultsVisible(2) },
-          winner_ties: resultsVisible(2) ? undecidedTies() : [],
+          winner_ties: [],
+          phase2_closed: phase2Closed(),
+          issues: phase2Closed() && !state.settings.results_published ? issuesCount() : 0,
           secret_missing: secretMissing(),
           ties: state.settings.finalists_confirmed || !resultsVisible(1) ? [] : tiesList(),
         }
@@ -479,17 +569,60 @@ export function createDemoApi(): VotingApi {
         return { ok: true }
       },
 
-      async setWinners(categoryId, candidateIds) {
-        await delay(250)
-        if (!resultsVisible(2)) return { ok: false, error: 'A 2ª fase ainda não fechou.' }
-        if (state.settings.results_published) return { ok: false, error: 'Os resultados já foram publicados: não é possível alterar os vencedores.' }
-        const w = categoryWinners(categoryId)
-        if (!w.tied) return { ok: false, error: 'Esta categoria não tem empate no 1.º lugar.' }
-        if (new Set(candidateIds).size !== 1) return { ok: false, error: 'Escolha um único vencedor.' }
-        if (candidateIds.some((id) => !w.top.includes(id))) return { ok: false, error: 'Só pode escolher entre os empatados no 1.º lugar.' }
-        state.winners = { ...(state.winners ?? {}), [categoryId]: [...new Set(candidateIds)] }
-        save()
-        return { ok: true }
+      async listFinalists(): Promise<FinalistRow[]> {
+        await delay(150)
+        return Object.entries(state.finalists)
+          .flatMap(([category_id, ids]) => ids.map((candidate_id) => ({ category_id, candidate_id, candidate_name: candidateName(candidate_id) })))
+          .sort((a, b) => a.candidate_name.localeCompare(b.candidate_name, 'pt'))
+      },
+      async galaData() {
+        await delay(200)
+        return demoGalaData(false)
+      },
+      async openSuper(user, password) {
+        await delay(500)
+        // demonstração: qualquer utilizador e palavra-passe servem (a verdadeira nunca está no site)
+        if (!user.trim() || !password) return { ok: false, error: 'Credenciais inválidas.' }
+        return {
+          ok: true,
+          session: {
+            overview: async () => {
+              await delay(150)
+              return superOverview()
+            },
+            setWinner: async (categoryId, candidateId) => {
+              await delay(250)
+              if (state.settings.results_published) return { ok: false, error: 'Os resultados já foram publicados: os vencedores já não podem ser mudados.' }
+              if (!phase2Closed()) return { ok: false, error: 'A 2ª fase ainda não terminou.' }
+              if (!votingCategories(2).some((c) => c.id === categoryId)) return { ok: false, error: 'Categoria inválida.' }
+              const winners = { ...(state.winners ?? {}) }
+              if (candidateId === null) delete winners[categoryId]
+              else {
+                if (!(state.finalists[categoryId] ?? []).includes(candidateId)) return { ok: false, error: 'Esta pessoa não é finalista nesta categoria.' }
+                winners[categoryId] = [candidateId]
+              }
+              state.winners = winners
+              save()
+              return superOverview()
+            },
+            galaData: async () => {
+              await delay(200)
+              return demoGalaData(true)
+            },
+            publish: async () => {
+              await delay(300)
+              if (state.settings.results_published) return { ok: true }
+              const err = publishError(state.settings.gala_at)
+              if (err) return { ok: false, error: err }
+              state.settings = { ...state.settings, results_published: true }
+              if (!hasPhase2Votes() && state.settings.finalists_confirmed) simulatePhase2()
+              state.phase = 'results'
+              save()
+              return { ok: true }
+            },
+            close: async () => {},
+          },
+        }
       },
       async resetFinalists() {
         if (hasPhase2Votes()) return { ok: false, error: 'A 2ª fase já tem votos: não é possível repor os finalistas.' }
@@ -514,15 +647,9 @@ export function createDemoApi(): VotingApi {
           (next.phase2_closes_at !== null && ms(next.phase2_closes_at)! <= ms(next.phase2_opens_at)!)
         )
           return { ok: false, error: 'As datas estão fora de ordem.' }
-        // como no servidor: não se publica com empates no 1.º lugar por decidir
-        if (patch.results_published && !state.settings.results_published && undecidedTies().length)
-          return { ok: false, error: 'Há empates no 1.º lugar por decidir. Escolham o vencedor em Resultados (2ª fase) antes de publicar.' }
-        // como no servidor: não se publica com prémios secretos sem o vencedor escrito
-        if (patch.results_published && !state.settings.results_published && secretMissing().length)
-          return { ok: false, error: 'Falta escrever o vencedor de um prémio secreto. Escrevam-no em Categorias antes de publicar.' }
-        // como no servidor: publicar só a partir do dia da gala
-        if (patch.results_published && !state.settings.results_published && !isGalaDayReached(next.gala_at, Date.now()))
-          return { ok: false, error: 'Os resultados só podem ser publicados a partir do dia da gala.' }
+        // como no servidor: situações a resolver, prémios secretos, dia da gala e, por fim, só o SuperAdmin publica
+        if (patch.results_published && !state.settings.results_published)
+          return { ok: false, error: publishError(next.gala_at) ?? 'Só o Super Admin tem permissão para publicar os resultados.' }
         state.settings = next
         if (patch.results_published !== undefined) {
           if (patch.results_published) {
@@ -538,6 +665,8 @@ export function createDemoApi(): VotingApi {
         if (confirmation !== 'APAGAR') return { ok: false, error: 'Confirmação inválida.' }
         for (const k of Object.keys(state.tallies)) if (k.startsWith(`${phase}|`)) delete state.tallies[k]
         for (const id of Object.keys(state.voted)) state.voted[id] = state.voted[id].filter((p) => p !== phase)
+        // como no servidor: apagar os votos da 2ª fase apaga também as escolhas da pessoa de fora
+        if (phase === 2) state.winners = {}
         save()
         return { ok: true }
       },

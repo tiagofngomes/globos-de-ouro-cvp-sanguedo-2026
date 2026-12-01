@@ -1,9 +1,10 @@
 import { Eye, EyeOff, Pause, Play, Save, Square, TriangleAlert } from 'lucide-react'
 import { useEffect, useState } from 'react'
 import { useApi } from '../../api/ApiContext'
-import type { EventSettings } from '../../api/types'
+import type { EventSettings, SuperSession } from '../../api/types'
 import { AdminPageTitle, Panel, PhaseBadge, useAdmin } from '../../components/admin/AdminLayout'
 import { DateTimeField } from '../../components/admin/DateTimeField'
+import { SuperLogin } from '../../components/admin/ResolveFlow'
 import { FullPageLoader, Spinner, useConfirm, useToast } from '../../components/ui/Feedback'
 import { formatDate, isGalaDayReached, isoToLisbonInput, lisbonInputToIso } from '../../lib/format'
 
@@ -38,6 +39,15 @@ export function SettingsPage() {
   const { overview, reload } = useAdmin()
   const toast = useToast()
   const ask = useConfirm()
+  // publicar os resultados: só com a palavra-passe do SuperAdmin
+  const [superOpen, setSuperOpen] = useState(false)
+  const publishAsSuper = async (session: SuperSession) => {
+    setSuperOpen(false)
+    const r = await session.publish()
+    await session.close()
+    toast(r.ok ? 'Resultados publicados!' : (r.error ?? 'Erro'), r.ok ? 'success' : 'error')
+    await reload()
+  }
   const [form, setForm] = useState<Record<DateKey, string> | null>(null)
   const [invalid, setInvalid] = useState<Partial<Record<DateKey, boolean>>>({})
   const [saving, setSaving] = useState(false)
@@ -196,6 +206,7 @@ export function SettingsPage() {
             </div>
           </Panel>
 
+          <SuperLogin open={superOpen} message="Só o Super Admin tem permissão para publicar os resultados." onClose={() => setSuperOpen(false)} onSuccess={publishAsSuper} />
           <Panel title="Publicação dos resultados">
             <p className="mb-4 text-sm text-gold-100/60">
               {s.results_published
@@ -233,7 +244,8 @@ export function SettingsPage() {
                   }))
                 )
                   return
-                update({ results_published: !s.results_published }, s.results_published ? 'Resultados ocultados.' : 'Resultados publicados!')
+                if (!s.results_published) setSuperOpen(true)
+                else update({ results_published: false }, 'Resultados ocultados.')
               }}
               disabled={!s.results_published && !canPublish}
               className={s.results_published ? 'btn-ghost w-full' : 'btn-red w-full'}

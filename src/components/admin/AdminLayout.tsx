@@ -119,6 +119,9 @@ export function AdminLayout() {
               <Link to={path('/gala')} className="btn-red btn-sm mt-4">
                 <Presentation className="h-4 w-4" /> Modo Gala
               </Link>
+              <Link to={`${path('/gala')}?modo=teste`} className="btn-ghost btn-sm mt-2">
+                <FlaskConical className="h-4 w-4" /> Modo teste
+              </Link>
             </nav>
             <div className="mt-auto space-y-3 text-xs text-gold-100/50">
               {overview && <PhaseBadge phase={overview.phase} />}
@@ -136,6 +139,9 @@ export function AdminLayout() {
               <div className="flex items-center gap-2">
                 <Link to={path('/gala')} className="btn-red btn-sm px-3" aria-label="Modo Gala">
                   <Presentation className="h-4 w-4" />
+                </Link>
+                <Link to={`${path('/gala')}?modo=teste`} className="btn-ghost btn-sm px-3" aria-label="Modo teste">
+                  <FlaskConical className="h-4 w-4" />
                 </Link>
                 <button onClick={signOut} className="btn-ghost btn-sm px-3" aria-label="Terminar sessão">
                   <LogOut className="h-4 w-4" />
