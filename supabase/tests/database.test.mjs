@@ -604,11 +604,19 @@ const audit = (await db.query(`select situacoes, escolha from public.winner_audi
 const tieAudit = audit.find((a) => a.situacoes.some((s) => s.startsWith('Empate no 1º lugar')))
 ok(audit.length >= 5 && tieAudit && /votos/.test(tieAudit.situacoes.join()) && /escolhido .* \(\d+ votos\)/.test(tieAudit.escolha), `registo guarda situações e escolhas (${audit.length} linhas)`)
 ok(audit.some((a) => a.situacoes.some((s) => s.includes(' em 1º lugar em ') && s.includes(' e '))), 'registo descreve a pessoa em 1º em duas categorias')
+{
+  const last = (await db.query(`select classificacao from public.winner_audit order by id desc limit 1`)).rows[0].classificacao
+  const all = last.categorias
+  ok(all.length >= 5 && all.every((k) => Array.isArray(k.votos) && 'mais_votado' in k && 'vencedor' in k), `cada escolha guarda a fotografia de todas as categorias (${all.length})`)
+  const changed = all.filter((k) => k.mais_votado && k.vencedor && k.mais_votado !== k.vencedor)
+  ok(changed.length >= 1 && changed.every((k) => k.escolhido_pelo_super_admin), 'a fotografia mostra onde o vencedor não é o mais votado (e que foi escolha do Super Admin)')
+}
 for (const [who, id] of [['admin', adminId], ['Super Admin', superId]]) {
   await asUser(id)
   ok(!!(await errOf(`select * from public.winner_audit`)), `${who} NÃO lê o registo`)
   ok(!!(await errOf(`insert into public.winner_audit (escolha) values ('x')`)), `${who} NÃO escreve no registo`)
   ok(!!(await errOf(`select public.issues_text()`)), `${who} NÃO usa a função do registo`)
+  ok(!!(await errOf(`select public.audit_snapshot()`)), `${who} NÃO usa a fotografia do registo`)
 }
 await asAnon('10.9.9.7')
 ok(!!(await errOf(`select * from public.winner_audit`)), 'anónimo NÃO lê o registo')
@@ -634,6 +642,12 @@ await asSuper()
 await db.exec(`update public.event_settings set gala_at = now() where id`)
 await asUser(superId)
 ok((await val(`select public.superadmin_publish_results()`)).ok === true, 'resolvido: o SuperAdmin publica')
+await asSuper()
+{
+  const pubRow = (await db.query(`select escolha, classificacao from public.winner_audit order by id desc limit 1`)).rows[0]
+  ok(pubRow.escolha === 'Resultados publicados' && pubRow.classificacao.categorias.length >= 5, 'na publicação fica a fotografia final de todas as categorias')
+}
+await asUser(superId)
 await asUser(adminId)
 ok((await val(`select public.admin_gala_data()`)).ok === true, 'depois de publicar, a gala abre para qualquer admin')
 await asAnon('10.9.9.9')
