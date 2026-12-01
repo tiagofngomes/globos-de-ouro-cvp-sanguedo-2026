@@ -89,6 +89,7 @@ create table if not exists public.winner_audit (
   situacoes  text[] not null default '{}',
   escolha    text not null
 );
+alter table public.winner_audit add column if not exists classificacao jsonb;
 
 -- Configuração do evento (linha única).
 create table if not exists public.event_settings (
@@ -151,6 +152,9 @@ begin
     if auth.uid() is not null and not public.is_superadmin() then
       raise exception 'Só o Super Admin tem permissão para publicar os resultados.' using errcode = 'P0001';
     end if;
+    -- registo: fotografia final de todas as categorias no momento da publicação
+    insert into public.winner_audit (situacoes, escolha, classificacao)
+    values ('{}', 'Resultados publicados', public.audit_snapshot());
   end if;
   return new;
 end
@@ -862,6 +866,37 @@ as $$
         + (select count(*) from public.winner_issues() i where i.kind = 'secret'))::integer
 $$;
 
+-- Fotografia completa para o registo: em cada categoria votada, todos os finalistas com os votos
+-- verdadeiros, o mais votado, o vencedor e se foi escolhido pelo Super Admin; e os prémios secretos.
+create or replace function public.audit_snapshot()
+returns jsonb
+language sql
+stable
+security definer
+set search_path = public
+as $$
+  with w as (select w.*, c.name from public.category_winners() w join public.candidates c on c.id = w.candidate_id)
+  select jsonb_build_object(
+    'categorias', coalesce((
+      select jsonb_agg(jsonb_build_object(
+               'categoria', k.name,
+               'votos', (select coalesce(jsonb_agg(jsonb_build_object('nome', x.name, 'votos', x.votes) order by x.votes desc, x.name), '[]'::jsonb)
+                           from w x where x.category_id = k.id),
+               'mais_votado', (select string_agg(x.name, ' e ' order by x.name) from w x
+                                where x.category_id = k.id and x.votes > 0
+                                  and x.votes = (select max(x2.votes) from w x2 where x2.category_id = k.id)),
+               'vencedor', (select string_agg(x.name, ' e ' order by x.name) from w x where x.category_id = k.id and x.is_winner),
+               'escolhido_pelo_super_admin', exists (select 1 from public.finalists f where f.category_id = k.id and f.declared_winner))
+             order by public.category_group(k.kind), k.sort_order)
+        from public.categories k
+       where k.active and k.kind in ('all', 'phase2')), '[]'::jsonb),
+    'premios_secretos', coalesce((
+      select jsonb_agg(jsonb_build_object('categoria', k.name, 'vencedor', k.secret_winner) order by k.sort_order)
+        from public.categories k
+       where k.active and k.kind = 'secret'), '[]'::jsonb)
+  )
+$$;
+
 -- As situações por resolver, em texto (para o registo de decisões).
 create or replace function public.issues_text()
 returns text[]
@@ -999,13 +1034,14 @@ begin
     end if;
     update public.finalists set declared_winner = (candidate_id = p_candidate) where category_id = p_category;
   end if;
-  insert into public.winner_audit (situacoes, escolha)
+  insert into public.winner_audit (situacoes, escolha, classificacao)
   select v_situacoes,
          'Em ' || k.name || ': ' ||
          coalesce((select 'escolhido ' || c.name || ' (' || coalesce(t.votes, 0) || case when coalesce(t.votes, 0) = 1 then ' voto)' else ' votos)' end
                      from public.candidates c
                      left join public.vote_tallies t on t.phase = 2 and t.category_id = p_category and t.candidate_id = c.id
-                    where c.id = p_candidate), 'volta ao mais votado')
+                    where c.id = p_candidate), 'volta ao mais votado'),
+         public.audit_snapshot()
     from public.categories k where k.id = p_category;
   return public.superadmin_overview();
 end
@@ -1462,6 +1498,7 @@ revoke execute on function public.phase2_closed() from public, anon, authenticat
 revoke execute on function public.winner_issues() from public, anon, authenticated;
 revoke execute on function public.issues_count() from public, anon, authenticated;
 revoke execute on function public.issues_text() from public, anon, authenticated;
+revoke execute on function public.audit_snapshot() from public, anon, authenticated;
 revoke execute on function public.assert_superadmin() from public, anon, authenticated;
 
 -- -----------------------------------------------------------------------------
