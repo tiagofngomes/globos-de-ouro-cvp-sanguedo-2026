@@ -14,6 +14,7 @@ import { byCategoryOrder, kindOf } from '../lib/categories'
 import { celebrate } from '../lib/celebrate'
 import { cn } from '../lib/cn'
 import { initials } from '../lib/format'
+import { normalizeText } from '../lib/normalize'
 import { playChartSound, preloadGalaSound, stopAllSounds } from '../lib/galaSound'
 
 interface CategoryShow {
@@ -35,6 +36,8 @@ type Slide =
 
 /** Duração do gráfico "a brincar" antes de parar nos valores reais (e aparecer a coroa). */
 const TEASE_MS = 7000
+/** Prémio secreto: a roleta para meio segundo antes (aos 6,5 s). */
+const SECRET_TEASE_MS = TEASE_MS - 500
 /** O som do gráfico começa este tempo depois de o gráfico aparecer. */
 const SOUND_DELAY_MS = 0
 
@@ -58,6 +61,7 @@ export function GalaPage() {
   const exitTo = fromHome ? path('/') : path('/admin')
   const [shows, setShows] = useState<CategoryShow[] | null>(null)
   const [preview, setPreview] = useState(false)
+  const [names, setNames] = useState<string[]>([])
   // gala verdadeira antes da publicação: pede a palavra-passe do SuperAdmin
   const [needSuper, setNeedSuper] = useState<Category[] | null>(null)
   const [blocked, setBlocked] = useState<string | null>(null)
@@ -71,11 +75,12 @@ export function GalaPage() {
   // ------------------------------------------------------------ dados ----
   useEffect(() => {
     ;(async () => {
-      const [cats, overview] = await Promise.all([api.admin.listCategories(), api.admin.overview()])
+      const [cats, overview, cands] = await Promise.all([api.admin.listCategories(), api.admin.overview(), api.admin.listCandidates()])
       // ordem por grupos: Todas as fases, Apenas 2ª fase e, no fim, os prémios secretos
       const active = cats.filter((c) => c.active !== false).sort(byCategoryOrder)
+      // nomes para a roleta dos prémios secretos
+      setNames(cands.filter((c) => c.active).map((c) => c.name))
       if (testMode) {
-        const cands = await api.admin.listCandidates()
         setPreview(true)
         setShows(
           trainingShows(
@@ -132,7 +137,7 @@ export function GalaPage() {
       // prémios secretos: categoria → vencedor
       ...shows.flatMap((s, ci) =>
         s.secret
-          ? [{ kind: 'category', ci } as Slide, { kind: 'winner', ci } as Slide]
+          ? [{ kind: 'category', ci } as Slide, { kind: 'race', ci } as Slide]
           : [{ kind: 'category', ci } as Slide, { kind: 'nominees', ci } as Slide, { kind: 'race', ci } as Slide],
       ),
       { kind: 'finale' },
@@ -299,7 +304,8 @@ export function GalaPage() {
           <CategorySlide show={show} index={slide.ci} total={shows.filter((s) => !s.secret).length} />
         )}
         {slide?.kind === 'nominees' && show && <NomineesSlide show={show} />}
-        {slide?.kind === 'race' && show && <RaceSlide show={show} sound={sound} />}
+        {slide?.kind === 'race' && show && !show.secret && <RaceSlide show={show} sound={sound} />}
+        {slide?.kind === 'race' && show && show.secret && <SecretRaceSlide show={show} sound={sound} names={names} />}
         {slide?.kind === 'winner' && show && <WinnerSlide show={show} />}
         {slide?.kind === 'finale' && <FinaleSlide shows={shows} />}
         {shows.length === 0 && <p className="text-gold-100/60">Sem dados para apresentar.</p>}
@@ -665,6 +671,91 @@ function RaceSlide({ show, sound }: { show: CategoryShow; sound: boolean }) {
           })}
         </div>
       )}
+    </div>
+  )
+}
+
+/**
+ * Prémio secreto: em vez do gráfico, uma roleta com nomes à sorte dos candidatos, cada vez
+ * mais depressa, com o mesmo som; aos 7 s (como nos gráficos) para e aparece o nome do
+ * vencedor escrito à mão, com a coroa. O nome do vencedor nunca passa na roleta.
+ */
+function SecretRaceSlide({ show, sound, names }: { show: CategoryShow; sound: boolean; names: string[] }) {
+  const winnerKey = normalizeText(show.winners[0]?.candidate_name ?? '')
+  const pool = useMemo(() => {
+    const list = names.filter((n) => normalizeText(n) !== winnerKey)
+    return list.length ? list : ['?']
+  }, [names, winnerKey])
+  const [current, setCurrent] = useState<{ name: string; k: number } | null>(null)
+  const [revealed, setRevealed] = useState(false)
+  const timersRef = useRef<number[]>([])
+
+  useEffect(() => {
+    const timers = timersRef.current
+    const at = (ms: number, fn: () => void) => timers.push(window.setTimeout(fn, ms))
+    const calmAt = SECRET_TEASE_MS - 900
+    let t = 300
+    let k = 0
+    let last = -1
+    while (t < calmAt) {
+      // um nome à sorte (nunca o mesmo duas vezes seguidas)
+      let idx = Math.floor(Math.random() * pool.length)
+      if (pool.length > 1 && idx === last) idx = (idx + 1) % pool.length
+      last = idx
+      const step = { name: pool[idx], k: k++ }
+      at(t, () => setCurrent(step))
+      t += 420 - (t / calmAt) * 340 // cada vez mais rápido: ~420 ms → ~80 ms
+    }
+    // suspense: pára num "?" antes do vencedor
+    at(calmAt, () => setCurrent({ name: '?', k: k + 1 }))
+    if (sound) at(SOUND_DELAY_MS, () => playChartSound())
+    at(SECRET_TEASE_MS, () => {
+      setRevealed(true)
+      celebrate('grand')
+    })
+    return () => {
+      timersRef.current.forEach((id) => window.clearTimeout(id))
+      timersRef.current = []
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
+
+  if (revealed) {
+    return (
+      <motion.div data-reveal className="flex w-full justify-center" initial={{ opacity: 0 }} animate={{ opacity: 1 }} transition={{ duration: 0.15 }}>
+        <WinnerSlide show={show} instant />
+      </motion.div>
+    )
+  }
+
+  return (
+    <div className="flex w-full max-w-[94vw] flex-col items-center text-center">
+      <div className="eyebrow text-[length:min(2.2vw,3.5vh)]">{show.category.name}</div>
+      <motion.h2
+        initial={{ opacity: 0, y: -10 }}
+        animate={{ opacity: 1, y: 0 }}
+        transition={{ delay: 0.2 }}
+        className="mt-[2vh] font-serif text-[length:min(4.4vw,7vh)] italic leading-[1.1] text-gold-50"
+      >
+        E o Globo da Cruz vai para…
+      </motion.h2>
+      <div className="relative mt-[8vh] flex h-[22vh] w-full items-center justify-center overflow-hidden">
+        {current && (
+          <motion.div
+            key={current.k}
+            initial={{ y: '-70%', opacity: 0, rotate: current.k % 2 ? -4 : 4, scale: 0.85 }}
+            animate={{ y: 0, opacity: 1, rotate: 0, scale: 1 }}
+            transition={{ type: 'spring', stiffness: 420, damping: 22 }}
+            className={cn(
+              'font-display font-bold leading-[1.05]',
+              current.name === '?' ? 'animate-pulse text-gold-200' : 'text-gold-animated',
+            )}
+            style={{ fontSize: current.name === '?' ? 'min(12vw, 18vh)' : 'min(7vw, 11vh)' }}
+          >
+            {current.name}
+          </motion.div>
+        )}
+      </div>
     </div>
   )
 }
