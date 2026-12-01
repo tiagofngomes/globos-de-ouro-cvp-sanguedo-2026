@@ -36,7 +36,7 @@ type Slide =
 /** Duração do gráfico "a brincar" antes de parar nos valores reais (e aparecer a coroa). */
 const TEASE_MS = 7000
 /** O som do gráfico começa este tempo depois de o gráfico aparecer. */
-const SOUND_DELAY_MS = 1200
+const SOUND_DELAY_MS = 0
 
 /**
  * MODO GALA — apresentação em ecrã completo para a cerimónia final.
@@ -566,7 +566,7 @@ function RaceSlide({ show, sound }: { show: CategoryShow; sound: boolean }) {
       // silêncio: todas iguais, a meio
       at(calmAt, () => setHeights(nominees.map(() => 50)))
     }
-    // o som da gala começa 1,2 s depois do gráfico; aos 7 s aparece o vencedor
+    // o som da gala começa logo com o gráfico; aos 7 s aparece o vencedor
     // (se o apresentador avançar antes disso, o som já não começa)
     if (sound) at(SOUND_DELAY_MS, () => playChartSound())
     // o gráfico dá lugar ao nome do vencedor (o som continua: é o mesmo ecrã)

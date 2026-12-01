@@ -1,11 +1,11 @@
 /**
- * Som da gala: um único ficheiro (public/sons/grafico.mp3), tocado só no ecrã do
+ * Som da gala: um único ficheiro (public/sons/chart.m4a), tocado só no ecrã do
  * gráfico. O som sobe até aos 7 s, o momento em que as barras param e aparece a coroa.
  *
  * O ficheiro é descarregado e preparado logo ao abrir a gala, para arrancar sem atraso.
  * Os navegadores só deixam tocar som depois de uma interação (tecla, clique ou comando).
  */
-const CHART_SOUND_URL = `${import.meta.env.BASE_URL}sons/grafico.mp3`
+const CHART_SOUND_URL = `${import.meta.env.BASE_URL}sons/chart.m4a`
 
 let ctx: AudioContext | null = null
 function audio(): AudioContext | null {
