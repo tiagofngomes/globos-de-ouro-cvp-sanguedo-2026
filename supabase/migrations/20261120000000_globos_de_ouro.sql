@@ -818,10 +818,11 @@ $$;
 -- Os administradores já não escolhem vencedores (veriam os resultados): agora é a pessoa de fora.
 drop function if exists public.admin_set_winners(uuid, jsonb);
 
--- Situações a resolver antes da gala (cada pessoa ganha no máximo uma categoria):
+-- Situações a resolver antes da gala (cada pessoa ganha no máximo uma categoria votada):
 --   'tie'    empate no 1º lugar ainda sem escolha;
---   'multi'  a mesma pessoa em 1º lugar em mais do que uma categoria;
---   'secret' quem ganha uma categoria votada é também o vencedor de um prémio secreto.
+--   'multi'  a mesma pessoa em 1º lugar em mais do que uma categoria votada.
+-- Os prémios secretos (vencedor escrito à mão) não entram nesta verificação: se escrevem
+-- o nome à mão, é porque querem mesmo dar aquele prémio àquela pessoa.
 -- Válvula de segurança: se for impossível (ex.: as mesmas pessoas finalistas em todas as
 -- categorias), a pessoa de fora pode aceitar a repetição escolhendo-a explicitamente em
 -- TODAS as categorias em causa. Basta uma dessas categorias não ter sido escolhida por ela
@@ -836,24 +837,13 @@ as $$
   with w as (select * from public.category_winners()),
   wins as (select w.category_id, w.candidate_id, w.decided from w where w.is_winner),
   ties as (select distinct w.category_id from w where w.tied and not w.decided),
-  multi as (select wins.candidate_id from wins group by wins.candidate_id having count(*) > 1 and not bool_and(wins.decided)),
-  secret as (
-    select wins.category_id, wins.candidate_id
-      from wins
-      join public.candidates c on c.id = wins.candidate_id
-     where not wins.decided
-       and exists (select 1 from public.categories k
-                    where k.active and k.kind = 'secret' and k.secret_winner is not null
-                      and public.normalize_name(k.secret_winner) = public.normalize_name(c.name))
-  )
+  multi as (select wins.candidate_id from wins group by wins.candidate_id having count(*) > 1 and not bool_and(wins.decided))
   select 'tie'::text, t.category_id, null::uuid from ties t
   union all
   select 'multi'::text, wins.category_id, wins.candidate_id from wins where wins.candidate_id in (select m.candidate_id from multi m)
-  union all
-  select 'secret'::text, s.category_id, s.candidate_id from secret s
 $$;
 
--- Quantas situações há por resolver (cada empate, cada pessoa repetida, cada prémio secreto repetido).
+-- Quantas situações há por resolver (cada empate e cada pessoa repetida).
 create or replace function public.issues_count()
 returns integer
 language sql
@@ -862,8 +852,7 @@ security definer
 set search_path = public
 as $$
   select ((select count(*) from public.winner_issues() i where i.kind = 'tie')
-        + (select count(distinct i.candidate_id) from public.winner_issues() i where i.kind = 'multi')
-        + (select count(*) from public.winner_issues() i where i.kind = 'secret'))::integer
+        + (select count(distinct i.candidate_id) from public.winner_issues() i where i.kind = 'multi'))::integer
 $$;
 
 -- Fotografia completa para o registo: em cada categoria votada, todos os finalistas com os votos
@@ -926,13 +915,6 @@ as $$
       join public.candidates p on p.id = i.candidate_id
      where i.kind = 'multi'
      group by p.name
-    union all
-    select p.name || ' ganha um prémio especial e está em 1º lugar em ' || k.name || ' (' || f.votes || case when f.votes = 1 then ' voto)' else ' votos)' end
-      from i
-      join public.categories k on k.id = i.category_id
-      join fin f on f.category_id = i.category_id and f.candidate_id = i.candidate_id
-      join public.candidates p on p.id = i.candidate_id
-     where i.kind = 'secret'
   ) s
 $$;
 

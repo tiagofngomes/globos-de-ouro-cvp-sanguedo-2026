@@ -235,9 +235,8 @@ function categoryWinners(catId: string) {
   return { top, tied, decided, winners: decided ? chosen : tied ? [] : top }
 }
 /**
- * Como no servidor (winner_issues): empates por decidir, pessoas em 1º lugar em mais do que
- * uma categoria e vencedores de categorias que também ganham um prémio secreto. Uma repetição
- * escolhida pela pessoa de fora em todas as categorias em causa fica aceite.
+ * Como no servidor (winner_issues): empates por decidir e pessoas em 1º lugar em mais do que
+ * uma categoria votada. Os prémios secretos (escritos à mão) não entram nesta verificação.
  */
 function winnerIssues(): WinnerIssue[] {
   const voted = votingCategories(2)
@@ -255,20 +254,13 @@ function winnerIssues(): WinnerIssue[] {
   for (const list of byPerson.values())
     if (list.length > 1 && !list.every((x) => x.decided))
       list.forEach((x) => out.push({ kind: 'multi', category_id: x.category_id, candidate_id: x.candidate_id }))
-  const secretNames = activeCategories()
-    .filter((c) => kindOf(c) === 'secret' && c.secret_winner)
-    .map((c) => normalizeText(c.secret_winner!))
-  for (const w of wins)
-    if (!w.decided && secretNames.includes(normalizeText(candidateName(w.candidate_id))))
-      out.push({ kind: 'secret', category_id: w.category_id, candidate_id: w.candidate_id })
   return out
 }
 function issuesCount() {
   const list = winnerIssues()
   return (
     list.filter((i) => i.kind === 'tie').length +
-    new Set(list.filter((i) => i.kind === 'multi').map((i) => i.candidate_id)).size +
-    list.filter((i) => i.kind === 'secret').length
+    new Set(list.filter((i) => i.kind === 'multi').map((i) => i.candidate_id)).size
   )
 }
 /** Como no servidor (admin_gala_data): antes da publicação, só o SuperAdmin abre a gala verdadeira. */

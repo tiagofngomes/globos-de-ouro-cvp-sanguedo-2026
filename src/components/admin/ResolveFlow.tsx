@@ -4,7 +4,6 @@ import { useApi } from '../../api/ApiContext'
 import type { SuperOverview, SuperSession } from '../../api/types'
 import { cn } from '../../lib/cn'
 import { plural } from '../../lib/format'
-import { normalizeText } from '../../lib/normalize'
 import { Modal, Spinner, useConfirm, useToast } from '../ui/Feedback'
 
 type Cat = NonNullable<SuperOverview['categories']>[number]
@@ -171,11 +170,6 @@ function SuperScreen({ session, onClose }: { session: SuperSession; onClose: () 
       cats.filter((c) => !except.includes(c.category_id) && c.finalists.some((f) => f.is_winner && f.candidate_id === candidateId)).map((c) => c.name),
     [cats],
   )
-  const secretOf = useCallback(
-    (name: string) => (ov?.secrets ?? []).find((s) => s.winner && normalizeText(s.winner) === normalizeText(name))?.name ?? null,
-    [ov],
-  )
-
   /** Guarda as escolhas pela ordem; se aparecer uma situação nova, ela fica logo à vista. */
   const apply = async (picks: Array<[string, string]>) => {
     setBusy(true)
@@ -200,10 +194,9 @@ function SuperScreen({ session, onClose }: { session: SuperSession; onClose: () 
     const ties = [...new Set(issues.filter((i) => i.kind === 'tie').map((i) => i.category_id))]
     const multi = new Map<string, string[]>()
     for (const i of issues.filter((x) => x.kind === 'multi' && x.candidate_id)) multi.set(i.candidate_id!, [...(multi.get(i.candidate_id!) ?? []), i.category_id])
-    const secret = issues.filter((i) => i.kind === 'secret' && i.candidate_id).map((i) => ({ category: i.category_id, candidate: i.candidate_id! }))
-    return { ties, multi: [...multi.entries()], secret }
+    return { ties, multi: [...multi.entries()] }
   }, [ov])
-  const total = groups.ties.length + groups.multi.length + groups.secret.length
+  const total = groups.ties.length + groups.multi.length
 
   return (
     <div className="fixed inset-0 z-50 overflow-y-auto bg-gala-950" role="dialog" aria-modal="true" aria-label="Super Admin">
@@ -251,7 +244,6 @@ function SuperScreen({ session, onClose }: { session: SuperSession; onClose: () 
                     options={c.finalists.filter((f) => f.votes === max)}
                     initial={null}
                     winsElsewhere={(id) => winsOf(id, [c.category_id])}
-                    secretOf={secretOf}
                     confirmLabel="Confirmar vencedor"
                     onConfirm={(id) => apply([[c.category_id, id]])}
                   />
@@ -265,34 +257,9 @@ function SuperScreen({ session, onClose }: { session: SuperSession; onClose: () 
                 personId={personId}
                 cats={catIds.map((id) => cats.find((c) => c.category_id === id)).filter((c): c is Cat => Boolean(c))}
                 winsOf={winsOf}
-                secretOf={secretOf}
                 onApply={apply}
               />
             ))}
-
-            {groups.secret.map(({ category, candidate }) => {
-              const c = cats.find((x) => x.category_id === category)
-              const person = c?.finalists.find((f) => f.candidate_id === candidate)
-              if (!c || !person) return null
-              const others = c.finalists.filter((f) => f.candidate_id !== candidate)
-              return (
-                <IssueCard key={`s-${category}-${candidate}`} title={`${person.name} também ganha um prémio especial`}>
-                  <p className="text-sm text-gold-100/70">
-                    {person.name} ganha o prémio <strong className="text-gold-100">{secretOf(person.name)}</strong> e está em 1º lugar em{' '}
-                    <strong className="text-gold-100">{c.name}</strong>. Fica com o prémio especial; em {c.name}, quem sobe?
-                  </p>
-                  <Picker
-                    category={c}
-                    options={others}
-                    initial={bestFree(others, (f) => winsOf(f.candidate_id, [c.category_id]).length > 0 || Boolean(secretOf(f.name)))}
-                    winsElsewhere={(id) => winsOf(id, [c.category_id])}
-                    secretOf={secretOf}
-                    confirmLabel="Confirmar"
-                    onConfirm={(id) => apply([[c.category_id, id]])}
-                  />
-                </IssueCard>
-              )
-            })}
           </div>
         )}
       </div>
@@ -305,13 +272,11 @@ function MultiCard({
   personId,
   cats: list,
   winsOf,
-  secretOf,
   onApply,
 }: {
   personId: string
   cats: Cat[]
   winsOf: (id: string, except?: string[]) => string[]
-  secretOf: (name: string) => string | null
   onApply: (picks: Array<[string, string]>) => Promise<void>
 }) {
   const ask = useConfirm()
@@ -320,7 +285,7 @@ function MultiCard({
   const others = list.filter((c) => c.category_id !== keep)
   const [up, setUp] = useState<Record<string, string | null>>({})
   // ao escolher onde fica, nas outras sobe o seguinte mais votado que ainda não ganha
-  // nenhuma categoria nem prémio especial (2º lugar, se não, 3º, e por aí fora)
+  // nenhuma categoria (2º lugar, se não, 3º, e por aí fora)
   useEffect(() => {
     if (!keep) return
     const next: Record<string, string | null> = {}
@@ -328,7 +293,7 @@ function MultiCard({
       if (c.category_id !== keep)
         next[c.category_id] = bestFree(
           c.finalists.filter((f) => f.candidate_id !== personId),
-          (f) => winsOf(f.candidate_id, [c.category_id]).length > 0 || Boolean(secretOf(f.name)),
+          (f) => winsOf(f.candidate_id, [c.category_id]).length > 0,
         )
     setUp(next)
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -396,7 +361,6 @@ function MultiCard({
               value={up[c.category_id] ?? null}
               onChange={(id) => setUp((u) => ({ ...u, [c.category_id]: id }))}
               winsElsewhere={(id) => winsOf(id, [c.category_id])}
-              secretOf={secretOf}
             />
           </div>
         ))}
@@ -434,26 +398,23 @@ function IssueCard({ title, children }: { title: string; children: React.ReactNo
   )
 }
 
-/** Lista de escolha com os votos; avisa logo se a pessoa escolhida já ganha outra categoria ou um prémio especial. */
+/** Lista de escolha com os votos; avisa logo se a pessoa escolhida já ganha outra categoria. */
 function Choices({
   name,
   options,
   value,
   onChange,
   winsElsewhere,
-  secretOf,
 }: {
   name: string
   options: Fin[]
   value: string | null
   onChange: (id: string) => void
   winsElsewhere: (id: string) => string[]
-  secretOf: (name: string) => string | null
 }) {
   const sorted = [...options].sort((a, b) => b.votes - a.votes)
   const chosen = sorted.find((f) => f.candidate_id === value)
-  const special = chosen ? secretOf(chosen.name) : null
-  const clash = chosen ? [...winsElsewhere(chosen.candidate_id), ...(special ? [special] : [])] : []
+  const clash = chosen ? winsElsewhere(chosen.candidate_id) : []
   return (
     <>
       <ul className="mt-2 space-y-1.5" role="radiogroup">
@@ -491,7 +452,6 @@ function Picker({
   options,
   initial,
   winsElsewhere,
-  secretOf,
   confirmLabel,
   onConfirm,
 }: {
@@ -499,7 +459,6 @@ function Picker({
   options: Fin[]
   initial: string | null
   winsElsewhere: (id: string) => string[]
-  secretOf: (name: string) => string | null
   confirmLabel: string
   onConfirm: (id: string) => void
 }) {
@@ -512,7 +471,6 @@ function Picker({
         value={value}
         onChange={setValue}
         winsElsewhere={winsElsewhere}
-        secretOf={secretOf}
       />
       <div className="mt-3 flex justify-end">
         <button onClick={() => value && onConfirm(value)} disabled={!value} className="btn-gold btn-sm">
