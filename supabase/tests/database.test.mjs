@@ -598,6 +598,21 @@ so = await val(`select public.superadmin_set_winner($1, null)`, [q])
 ok(kindsOf(so) === 'multi,multi', 'voltar ao mais votado faz reaparecer a situação')
 so = await val(`select public.superadmin_set_winner($1, $2)`, [q, qSecond])
 
+// registo de decisões (auditoria): guardado, mas ninguém do site o consegue ler
+await asSuper()
+const audit = (await db.query(`select situacoes, escolha from public.winner_audit order by id`)).rows
+const tieAudit = audit.find((a) => a.situacoes.some((s) => s.startsWith('Empate no 1º lugar')))
+ok(audit.length >= 5 && tieAudit && /votos/.test(tieAudit.situacoes.join()) && /escolhido .* \(\d+ votos\)/.test(tieAudit.escolha), `registo guarda situações e escolhas (${audit.length} linhas)`)
+ok(audit.some((a) => a.situacoes.some((s) => s.includes(' em 1º lugar em ') && s.includes(' e '))), 'registo descreve a pessoa em 1º em duas categorias')
+for (const [who, id] of [['admin', adminId], ['Super Admin', superId]]) {
+  await asUser(id)
+  ok(!!(await errOf(`select * from public.winner_audit`)), `${who} NÃO lê o registo`)
+  ok(!!(await errOf(`insert into public.winner_audit (escolha) values ('x')`)), `${who} NÃO escreve no registo`)
+  ok(!!(await errOf(`select public.issues_text()`)), `${who} NÃO usa a função do registo`)
+}
+await asAnon('10.9.9.7')
+ok(!!(await errOf(`select * from public.winner_audit`)), 'anónimo NÃO lê o registo')
+
 // já sem situações: gala verdadeira e publicação
 await asUser(adminId)
 ok((await val(`select public.admin_overview()`)).issues === 0, 'painel: sem situações')

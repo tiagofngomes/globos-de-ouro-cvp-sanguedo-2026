@@ -81,6 +81,15 @@ create table if not exists public.superadmins (
   created_at timestamptz not null default now()
 );
 
+-- Registo das decisões do Super Admin (auditoria). Não aparece no site: nenhuma página nem
+-- conta o consegue ler (sem permissões nem políticas). Só se consulta diretamente na base de dados.
+create table if not exists public.winner_audit (
+  id         bigint generated always as identity primary key,
+  created_at timestamptz not null default now(),
+  situacoes  text[] not null default '{}',
+  escolha    text not null
+);
+
 -- Configuração do evento (linha única).
 create table if not exists public.event_settings (
   id                     boolean primary key default true check (id),
@@ -291,6 +300,7 @@ alter table public.voting_sessions    enable row level security;
 alter table public.access_attempts    enable row level security;
 alter table public.category_eligible  enable row level security;
 alter table public.superadmins        enable row level security;
+alter table public.winner_audit       enable row level security;
 
 drop policy if exists admins_self_read on public.admins;
 create policy admins_self_read on public.admins for select to authenticated using (user_id = auth.uid());
@@ -852,6 +862,45 @@ as $$
         + (select count(*) from public.winner_issues() i where i.kind = 'secret'))::integer
 $$;
 
+-- As situações por resolver, em texto (para o registo de decisões).
+create or replace function public.issues_text()
+returns text[]
+language sql
+stable
+security definer
+set search_path = public
+as $$
+  with w as (select * from public.category_winners()),
+  i as (select * from public.winner_issues()),
+  fin as (
+    select w.category_id, w.candidate_id, c.name, w.votes
+      from w join public.candidates c on c.id = w.candidate_id
+  )
+  select coalesce(array_agg(t order by t), '{}') from (
+    select 'Empate no 1º lugar em ' || k.name || ': ' ||
+           (select string_agg(f.name || ' (' || f.votes || case when f.votes = 1 then ' voto)' else ' votos)' end, ', ' order by f.name)
+              from fin f where f.category_id = k.id and f.votes = (select max(f2.votes) from fin f2 where f2.category_id = k.id)) as t
+      from (select distinct category_id from i where kind = 'tie') x
+      join public.categories k on k.id = x.category_id
+    union all
+    select p.name || ' em 1º lugar em ' ||
+           string_agg(k.name || ' (' || f.votes || case when f.votes = 1 then ' voto)' else ' votos)' end, ' e ' order by k.name)
+      from i
+      join public.categories k on k.id = i.category_id
+      join fin f on f.category_id = i.category_id and f.candidate_id = i.candidate_id
+      join public.candidates p on p.id = i.candidate_id
+     where i.kind = 'multi'
+     group by p.name
+    union all
+    select p.name || ' ganha um prémio especial e está em 1º lugar em ' || k.name || ' (' || f.votes || case when f.votes = 1 then ' voto)' else ' votos)' end
+      from i
+      join public.categories k on k.id = i.category_id
+      join fin f on f.category_id = i.category_id and f.candidate_id = i.candidate_id
+      join public.candidates p on p.id = i.candidate_id
+     where i.kind = 'secret'
+  ) s
+$$;
+
 create or replace function public.is_superadmin()
 returns boolean
 language sql
@@ -927,6 +976,8 @@ language plpgsql
 security definer
 set search_path = public
 as $$
+declare
+  v_situacoes text[];
 begin
   perform public.assert_superadmin();
   if (select results_published from public.event_settings where id) then
@@ -938,6 +989,8 @@ begin
   if not exists (select 1 from public.categories where id = p_category and active and kind in ('all', 'phase2')) then
     return jsonb_build_object('ok', false, 'error', 'Categoria inválida.');
   end if;
+  -- registo (auditoria): as situações deste momento e a escolha feita
+  v_situacoes := public.issues_text();
   if p_candidate is null then
     update public.finalists set declared_winner = false where category_id = p_category and declared_winner;
   else
@@ -946,6 +999,14 @@ begin
     end if;
     update public.finalists set declared_winner = (candidate_id = p_candidate) where category_id = p_category;
   end if;
+  insert into public.winner_audit (situacoes, escolha)
+  select v_situacoes,
+         'Em ' || k.name || ': ' ||
+         coalesce((select 'escolhido ' || c.name || ' (' || coalesce(t.votes, 0) || case when coalesce(t.votes, 0) = 1 then ' voto)' else ' votos)' end
+                     from public.candidates c
+                     left join public.vote_tallies t on t.phase = 2 and t.category_id = p_category and t.candidate_id = c.id
+                    where c.id = p_candidate), 'volta ao mais votado')
+    from public.categories k where k.id = p_category;
   return public.superadmin_overview();
 end
 $$;
@@ -1400,6 +1461,7 @@ revoke execute on function public.guard_categories() from public, anon, authenti
 revoke execute on function public.phase2_closed() from public, anon, authenticated;
 revoke execute on function public.winner_issues() from public, anon, authenticated;
 revoke execute on function public.issues_count() from public, anon, authenticated;
+revoke execute on function public.issues_text() from public, anon, authenticated;
 revoke execute on function public.assert_superadmin() from public, anon, authenticated;
 
 -- -----------------------------------------------------------------------------
