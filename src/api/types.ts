@@ -118,8 +118,12 @@ export interface AdminOverview {
   finalists_count: number
   /** os resultados de uma fase só ficam visíveis depois de essa fase fechar (anonimato) */
   results_visible: { phase1: boolean; phase2: boolean }
-  /** categorias com empate no 1.º lugar da 2ª fase ainda por decidir */
+  /** (antigo) já não é usado: os empates são resolvidos pela pessoa de fora (SuperAdmin) */
   winner_ties: string[]
+  /** a 2ª fase já terminou (os votos estão fechados) */
+  phase2_closed?: boolean
+  /** quantas situações há a resolver antes da gala (só o número, sem nomes) */
+  issues?: number
   /** prémios secretos ativos ainda sem o vencedor escrito (bloqueiam a gala e a publicação) */
   secret_missing?: string[]
   ties: string[]
@@ -131,8 +135,54 @@ export interface ResultRow {
   candidate_name: string
   votes: number
   is_finalist: boolean
-  /** 2ª fase: vencedor (o mais votado, ou o escolhido pelos administradores em caso de empate) */
+  /** 2ª fase: vencedor (o mais votado, ou o escolhido pela pessoa de fora) */
   is_winner?: boolean
+}
+
+/** Finalista aprovado (sem votos). */
+export interface FinalistRow {
+  category_id: string
+  candidate_id: string
+  candidate_name: string
+}
+
+/** Gala verdadeira: só no dia da gala, com a 2ª fase terminada e sem situações a resolver. */
+export type GalaData = { ok: true; rows: ResultRow[] } | { ok: false; error: 'phase2_open' | 'before_gala' | 'issues' | 'superadmin' | string }
+
+/** Situação a resolver: empate no 1º lugar, pessoa em 1º em várias categorias, ou vencedor de um prémio secreto. */
+export interface WinnerIssue {
+  kind: 'tie' | 'multi' | 'secret'
+  category_id: string
+  candidate_id: string | null
+}
+
+/** Ecrã da pessoa de fora (SuperAdmin): nomes e votos da 2ª fase, só para resolver situações. */
+export interface SuperOverview {
+  ok: boolean
+  error?: string
+  categories?: Array<{
+    category_id: string
+    name: string
+    kind: CategoryKind
+    /** a pessoa de fora já escolheu o vencedor desta categoria */
+    decided: boolean
+    /** do mais votado para o menos votado */
+    finalists: Array<{ candidate_id: string; name: string; votes: number; is_winner: boolean }>
+  }>
+  issues?: WinnerIssue[]
+  secrets?: Array<{ category_id: string; name: string; winner: string | null }>
+}
+
+/** Sessão temporária da pessoa de fora: fecha-se ao sair do ecrã (a palavra-passe é pedida sempre). */
+export interface SuperSession {
+  overview(): Promise<SuperOverview>
+  /** escolhe o vencedor de uma categoria (null: volta ao mais votado) */
+  setWinner(categoryId: string, candidateId: string | null): Promise<SuperOverview>
+  /** dados da gala verdadeira (antes da publicação, só com a conta do SuperAdmin) */
+  galaData(): Promise<GalaData>
+  /** publicar os resultados (só o SuperAdmin) */
+  publish(): Promise<OpResult>
+  close(): Promise<void>
 }
 
 export interface ProposalRow {
@@ -194,8 +244,12 @@ export interface VotingApi {
     finalistProposal(): Promise<ProposalRow[]>
     setFinalists(selection: Record<string, string[]>): Promise<OpResult>
     resetFinalists(): Promise<OpResult>
-    /** escolhe o vencedor (um só) numa categoria empatada no 1.º lugar */
-    setWinners(categoryId: string, candidateIds: string[]): Promise<OpResult>
+    /** finalistas aprovados, sem votos */
+    listFinalists(): Promise<FinalistRow[]>
+    /** dados da gala verdadeira (só no dia da gala e sem situações a resolver) */
+    galaData(): Promise<GalaData>
+    /** abre o ecrã da pessoa de fora: pede sempre o utilizador e a palavra-passe do SuperAdmin */
+    openSuper(user: string, password: string): Promise<{ ok: true; session: SuperSession } | { ok: false; error: string }>
     updateSettings(patch: Partial<EventSettings>): Promise<OpResult>
     resetVotes(phase: 1 | 2, confirmation: string): Promise<OpResult>
 

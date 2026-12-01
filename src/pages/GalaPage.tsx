@@ -7,6 +7,7 @@ import type { Category, ResultRow } from '../api/types'
 import { GalaBackground } from '../components/layout/GalaBackground'
 import { CategoryMedallion } from '../components/ui/CategoryIcon'
 import { CvpBrand } from '../components/ui/CvpBrand'
+import { SuperLogin } from '../components/admin/ResolveFlow'
 import { FullPageLoader } from '../components/ui/Feedback'
 import { Trophy } from '../components/ui/Trophy'
 import { byCategoryOrder, kindOf } from '../lib/categories'
@@ -35,7 +36,7 @@ type Slide =
 /** Duração do gráfico "a brincar" antes de parar nos valores reais (e aparecer a coroa). */
 const TEASE_MS = 7000
 /** O som do gráfico começa este tempo depois de o gráfico aparecer. */
-const SOUND_DELAY_MS = 1200
+const SOUND_DELAY_MS = 0
 
 /**
  * MODO GALA — apresentação em ecrã completo para a cerimónia final.
@@ -52,11 +53,15 @@ export function GalaPage() {
   // aberto pelo cartão "Gala" da página inicial: ao sair volta à página inicial (o menu do painel nunca aparece)
   const [params] = useSearchParams()
   const fromHome = params.get('de') === 'inicio'
+  // Modo teste: nomes à sorte, para ensaiar (o Modo Gala é só a gala verdadeira)
+  const testMode = params.get('modo') === 'teste'
   const exitTo = fromHome ? path('/') : path('/admin')
   const [shows, setShows] = useState<CategoryShow[] | null>(null)
   const [preview, setPreview] = useState(false)
+  // gala verdadeira antes da publicação: pede a palavra-passe do SuperAdmin
+  const [needSuper, setNeedSuper] = useState<Category[] | null>(null)
   const [blocked, setBlocked] = useState<string | null>(null)
-  const [blockedGoTo, setBlockedGoTo] = useState<'definicoes' | 'resultados' | 'categorias'>('definicoes')
+  const [blockedGoTo, setBlockedGoTo] = useState<'definicoes' | 'painel' | 'categorias'>('definicoes')
   const [i, setI] = useState(0)
   const [sound, setSound] = useState(true)
   const [fs, setFs] = useState(false)
@@ -69,18 +74,20 @@ export function GalaPage() {
       const [cats, overview] = await Promise.all([api.admin.listCategories(), api.admin.overview()])
       // ordem por grupos: Todas as fases, Apenas 2ª fase e, no fim, os prémios secretos
       const active = cats.filter((c) => c.active !== false).sort(byCategoryOrder)
-      const vis = overview.results_visible
-      // anonimato: os resultados de uma fase só existem para o painel depois de a fase fechar
-      if (!vis.phase2 && overview.settings.finalists_confirmed && (overview.phase === 'phase2' || overview.phase === 'paused')) {
-        setBlocked('A 2ª fase ainda está a decorrer. Encerre-a em “Datas e fases” para poder apresentar os vencedores.')
-        setShows([])
+      if (testMode) {
+        const cands = await api.admin.listCandidates()
+        setPreview(true)
+        setShows(
+          trainingShows(
+            active,
+            cands.filter((c) => c.active).map((c) => c.name),
+          ),
+        )
         return
       }
-      if (vis.phase2 && overview.winner_ties.length > 0) {
-        setBlocked(
-          `Há empate no 1.º lugar em ${overview.winner_ties.length === 1 ? '1 categoria' : `${overview.winner_ties.length} categorias`}. Escolham o vencedor em Resultados (2ª fase) para poder apresentar a gala.`,
-        )
-        setBlockedGoTo('resultados')
+      // anonimato: os resultados de uma fase só existem para o painel depois de a fase fechar
+      if (!overview.phase2_closed && overview.settings.finalists_confirmed && (overview.phase === 'phase2' || overview.phase === 'paused')) {
+        setBlocked('A 2ª fase ainda está a decorrer. Encerre-a em “Datas e fases” para poder apresentar os vencedores.')
         setShows([])
         return
       }
@@ -93,63 +100,29 @@ export function GalaPage() {
         setShows([])
         return
       }
-      let rows = vis.phase2 ? await api.admin.results(2) : []
-      let isPreview = false
-      if (rows.length === 0) {
-        if (!vis.phase1) {
-          setBlocked('A 1ª fase ainda está a decorrer. Os resultados só podem ser apresentados depois de a votação fechar.')
-          setShows([])
-          return
-        }
-        // ensaio antes de haver resultados da 2ª fase: usa os finalistas aprovados (com os
-        // votos da 1ª fase); se ainda não foram aprovados, os N mais votados da 1ª fase
-        isPreview = true
-        const [r1, cands] = await Promise.all([api.admin.results(1), api.admin.listCandidates()])
-        const approved = r1.filter((r) => r.is_finalist)
-        rows = active.flatMap((c) =>
-          // "Apenas 2ª fase": não tem votos da 1ª fase; o ensaio usa as pessoas escolhidas
-          kindOf(c) === 'phase2'
-            ? (c.eligible ?? []).flatMap((id) => {
-                const cand = cands.find((x) => x.id === id && x.active)
-                return cand ? [{ category_id: c.id, candidate_id: id, candidate_name: cand.name, votes: 0, is_finalist: true }] : []
-              })
-            : approved.length > 0
-              ? approved.filter((r) => r.category_id === c.id)
-              : r1
-                  .filter((r) => r.category_id === c.id)
-                  .sort((a, b) => b.votes - a.votes)
-                  .slice(0, overview.settings.finalists_per_category),
-        )
+      // gala verdadeira: só no dia da gala, com a 2ª fase terminada e sem situações a resolver
+      const gala = await api.admin.galaData()
+      if (gala.ok) {
+        setShows(realShows(active, gala.rows))
+        return
       }
-      setPreview(isPreview)
-      setShows(
-        active.map((category) => {
-          // prémio secreto: o vencedor escrito à mão, sem votos
-          if (kindOf(category) === 'secret') {
-            const winner: ResultRow = {
-              category_id: category.id,
-              candidate_id: category.id,
-              candidate_name: category.secret_winner ?? '',
-              votes: 0,
-              is_finalist: true,
-              is_winner: true,
-            }
-            return { category, nominees: [], winners: category.secret_winner ? [winner] : [], total: 0, secret: true }
-          }
-          const list = rows.filter((r) => r.category_id === category.id)
-          const max = Math.max(0, ...list.map((r) => r.votes))
-          return {
-            category,
-            // nomeados por ordem alfabética para não revelar o vencedor
-            nominees: [...list].sort((a, b) => a.candidate_name.localeCompare(b.candidate_name, 'pt')),
-            // vencedores: os indicados pelo servidor (com a escolha dos administradores em caso de empate)
-            winners: list.some((r) => r.is_winner) ? list.filter((r) => r.is_winner) : max > 0 ? list.filter((r) => r.votes === max) : [],
-            total: list.reduce((a, r) => a + r.votes, 0),
-          }
-        }),
-      )
+      if (gala.error === 'superadmin') {
+        setNeedSuper(active)
+        return
+      }
+      if (gala.error === 'issues') {
+        setBlocked('Há uma situação a resolver antes da gala. Veja o aviso no Painel.')
+        setBlockedGoTo('painel')
+      } else if (!overview.results_visible.phase1) {
+        setBlocked('A 1ª fase ainda está a decorrer. Os resultados só podem ser apresentados depois de a votação fechar.')
+      } else if (gala.error === 'phase2_open') {
+        setBlocked('A 2ª fase ainda não terminou. Para ensaiar, use o Modo teste.')
+      } else {
+        setBlocked('A gala verdadeira só abre no dia da gala. Para ensaiar, use o Modo teste.')
+      }
+      setShows([])
     })().catch(() => setShows([]))
-  }, [api])
+  }, [api, testMode])
 
   const slides = useMemo<Slide[]>(() => {
     if (!shows) return []
@@ -211,6 +184,8 @@ export function GalaPage() {
   useEffect(() => {
     const onFs = () => setFs(Boolean(document.fullscreenElement))
     const onKey = (e: KeyboardEvent) => {
+      // a escrever a palavra-passe do SuperAdmin: as teclas são para o campo, não para a gala
+      if ((e.target as HTMLElement | null)?.closest?.('input, textarea')) return
       if (['ArrowRight', ' ', 'PageDown', 'Enter'].includes(e.key)) {
         e.preventDefault()
         next()
@@ -239,6 +214,27 @@ export function GalaPage() {
     return () => window.clearTimeout(hideTimer.current)
   }, [])
 
+  if (needSuper && !shows) {
+    return (
+      <div className="fixed inset-0 overflow-hidden bg-gala-950">
+        <GalaBackground intensity={0.5} />
+        <SuperLogin
+          open
+          message="Só o Super Admin tem permissão para abrir a gala."
+          onClose={() => navigate(exitTo)}
+          onSuccess={async (session) => {
+            const g = await session.galaData()
+            await session.close()
+            if (g.ok) setShows(realShows(needSuper, g.rows))
+            else {
+              setBlocked(g.error === 'issues' ? 'Há uma situação a resolver antes da gala. Veja o aviso no Painel.' : 'Não foi possível abrir a gala.')
+              setShows([])
+            }
+          }}
+        />
+      </div>
+    )
+  }
   if (!shows) return <FullPageLoader label="A preparar o palco…" />
   if (blocked) {
     return (
@@ -251,8 +247,8 @@ export function GalaPage() {
           <p className="mt-4 text-gold-100/70">{blocked}</p>
           <div className="mt-8 flex flex-wrap justify-center gap-3">
             {!fromHome && (
-              <button onClick={() => navigate(path(`/admin/${blockedGoTo}`))} className="btn-gold">
-                {blockedGoTo === 'resultados' ? 'Ir para Resultados' : blockedGoTo === 'categorias' ? 'Ir para Categorias' : 'Ir para Datas e fases'}
+              <button onClick={() => navigate(path(blockedGoTo === 'painel' ? '/admin' : `/admin/${blockedGoTo}`))} className="btn-gold">
+                {blockedGoTo === 'painel' ? 'Ir para o Painel' : blockedGoTo === 'categorias' ? 'Ir para Categorias' : 'Ir para Datas e fases'}
               </button>
             )}
             <button onClick={() => navigate(exitTo)} className={fromHome ? 'btn-gold' : 'btn-ghost'}>
@@ -283,7 +279,7 @@ export function GalaPage() {
       </div>
       {preview && (
         <div className="absolute right-6 top-5 z-10 rounded-full border border-cvp-500/50 bg-cvp-500/15 px-3 py-1 text-[11px] uppercase tracking-[0.2em] text-red-100">
-          Ensaio · dados da 1ª fase
+          Teste · nomes à sorte
         </div>
       )}
 
@@ -358,6 +354,60 @@ function CtrlBtn({ children, onClick, label, active }: { children: React.ReactNo
 }
 
 // ------------------------------------------------------------------ slides --
+
+/** Gala verdadeira: o vencedor de cada categoria é o indicado pelo servidor (um só). */
+function realShows(active: Category[], rows: ResultRow[]): CategoryShow[] {
+  return active.map((category) => {
+    // prémio secreto: o vencedor escrito à mão, sem votos
+    if (kindOf(category) === 'secret') {
+      const winner: ResultRow = {
+        category_id: category.id,
+        candidate_id: category.id,
+        candidate_name: category.secret_winner ?? '',
+        votes: 0,
+        is_finalist: true,
+        is_winner: true,
+      }
+      return { category, nominees: [], winners: category.secret_winner ? [winner] : [], total: 0, secret: true }
+    }
+    const list = rows.filter((r) => r.category_id === category.id)
+    return {
+      category,
+      // nomeados por ordem alfabética para não revelar o vencedor
+      nominees: [...list].sort((a, b) => a.candidate_name.localeCompare(b.candidate_name, 'pt')),
+      winners: list.filter((r) => r.is_winner),
+      total: list.reduce((a, r) => a + r.votes, 0),
+    }
+  })
+}
+
+/** Ensaio: 5 nomes à sorte por categoria e um vencedor à sorte (nada de verdadeiro). */
+function trainingShows(active: Category[], names: string[]): CategoryShow[] {
+  const shuffle = <T,>(list: T[]) => {
+    const out = [...list]
+    for (let k = out.length - 1; k > 0; k--) {
+      const j = Math.floor(Math.random() * (k + 1))
+      ;[out[k], out[j]] = [out[j], out[k]]
+    }
+    return out
+  }
+  return active.map((category) => {
+    const secret = kindOf(category) === 'secret'
+    const picked = shuffle(names).slice(0, secret ? 1 : 5)
+    const winnerName = picked[Math.floor(Math.random() * picked.length)]
+    const nominees: ResultRow[] = picked.map((name, k) => ({
+      category_id: category.id,
+      candidate_id: `treino-${category.id}-${k}`,
+      candidate_name: name,
+      votes: 0,
+      is_finalist: true,
+      is_winner: name === winnerName,
+    }))
+    const winners = nominees.filter((n) => n.is_winner)
+    if (secret) return { category, nominees: [], winners, total: 0, secret: true }
+    return { category, nominees: [...nominees].sort((a, b) => a.candidate_name.localeCompare(b.candidate_name, 'pt')), winners, total: 0 }
+  })
+}
 
 const ease = [0.22, 1, 0.36, 1] as const
 
@@ -516,7 +566,7 @@ function RaceSlide({ show, sound }: { show: CategoryShow; sound: boolean }) {
       // silêncio: todas iguais, a meio
       at(calmAt, () => setHeights(nominees.map(() => 50)))
     }
-    // o som da gala começa 1,2 s depois do gráfico; aos 7 s aparece o vencedor
+    // o som da gala começa logo com o gráfico; aos 7 s aparece o vencedor
     // (se o apresentador avançar antes disso, o som já não começa)
     if (sound) at(SOUND_DELAY_MS, () => playChartSound())
     // o gráfico dá lugar ao nome do vencedor (o som continua: é o mesmo ecrã)

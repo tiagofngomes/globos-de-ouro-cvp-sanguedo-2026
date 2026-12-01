@@ -109,7 +109,7 @@ ok(st.categories.length === 6, 'estado público inclui as categorias')
 ok(st.codes_numeric === true, 'códigos só com números: teclado numérico')
 
 // ---- anon sem acesso direto
-for (const t of ['members', 'vote_tallies', 'vote_participation', 'candidates', 'event_settings']) {
+for (const t of ['members', 'vote_tallies', 'vote_participation', 'candidates', 'event_settings', 'superadmins']) {
   let denied = false
   try {
     const r = await db.query(`select * from public.${t}`)
@@ -178,6 +178,10 @@ ok(s.ok === true, 'outros IPs continuam a poder votar')
 await asSuper()
 const adminId = await val(`insert into auth.users (email) values ('admin@x.pt') returning id`)
 await db.query(`insert into public.admins (user_id) values ($1)`, [adminId])
+// SuperAdmin (a pessoa de fora): é também administrador, com o botão Resolver
+const superId = await val(`insert into auth.users (email) values ('super@x.pt') returning id`)
+await db.query(`insert into public.admins (user_id) values ($1)`, [superId])
+await db.query(`insert into public.superadmins (user_id) values ($1)`, [superId])
 const m5 = await val(`select id from public.members where member_number = '1005'`)
 await asUser(adminId)
 await db.query(`select public.admin_set_member_pin($1, '4321')`, [m5])
@@ -214,6 +218,9 @@ ok(await tryq(`delete from public.members where member_number = 'T-1'`), 'admin 
 ok(!(await tryq(`select * from public.vote_tallies`)), 'admin NÃO lê os totais diretamente (só pelas funções)')
 ok(await tryq(`select * from public.finalists`), 'admin lê finalistas')
 ok(!(await tryq(`select * from public.vote_participation`)), 'admin NÃO lê quem votou (vote_participation)')
+ok(!(await tryq(`select * from public.superadmins`)), 'admin NÃO lê a lista de SuperAdmins')
+ok(!(await tryq(`insert into public.superadmins (user_id) values ('${adminId}')`)), 'admin NÃO se consegue tornar SuperAdmin')
+ok((await val(`select public.is_superadmin()`)) === false, 'o admin normal não é SuperAdmin')
 await asAnon('10.2.2.2')
 s = await val(`select public.start_voting_session('1005')`)
 ok(s.error === 'pin_required', 'PIN pedido quando definido')
@@ -360,6 +367,29 @@ s = await val(`select public.start_voting_session('1001')`)
 ok(s.error === 'already_voted', 'bloqueado após votar na final')
 
 // ---- resultados
+const errOf = async (sql, params) => {
+  try {
+    await db.query(sql, params)
+    return null
+  } catch (e) {
+    return e.message
+  }
+}
+// O SuperAdmin escolhe um vencedor por categoria sem ninguém repetido (nem o vencedor de um prémio secreto)
+const resolveAll = async () => {
+  await asUser(superId)
+  let o = await val(`select public.superadmin_overview()`)
+  if (!o.ok) return false
+  const used = new Set(o.secrets.map((x) => (x.winner ?? '').toLowerCase()))
+  for (const k of o.categories) {
+    // sem ninguém livre (impossível cumprir): fica a escolha explícita do mais votado
+    const pick = k.finalists.find((f) => !used.has(f.name.toLowerCase())) ?? k.finalists[0]
+    used.add(pick.name.toLowerCase())
+    o = await val(`select public.superadmin_set_winner($1, $2)`, [k.category_id, pick.candidate_id])
+    if (!o.ok) return false
+  }
+  return o.issues.length === 0
+}
 let pub = await val(`select public.get_public_results()`)
 ok(pub.published === false, 'resultados privados durante a votação')
 await asUser(adminId)
@@ -368,8 +398,21 @@ ok(r.ok === false, 'finalistas bloqueados depois de existirem votos na final')
 ok((await db.query(`select * from public.admin_results(2)`)).rows.length === 0, 'resultados da 2ª fase escondidos enquanto está aberta')
 ok((await db.query(`select * from public.admin_results(1)`)).rows.length > 0, 'resultados da 1ª fase visíveis depois do fecho')
 await db.exec(`update public.event_settings set phase2_closes_at = now() - interval '1 minute' where id;`)
-const res2 = (await db.query(`select * from public.admin_results(2)`)).rows
-ok(res2.length === 30 && res2.filter((x) => x.votes === 1).length === 6, 'depois do fecho: resultados da 2ª fase com todos os finalistas, 6 com 1 voto')
+ok((await db.query(`select * from public.admin_results(2)`)).rows.length === 0, 'SURPRESA: depois do fecho, os resultados da 2ª fase continuam escondidos aos administradores')
+let ovClosed = await val(`select public.admin_overview()`)
+ok(ovClosed.phase2_closed === true && ovClosed.results_visible.phase2 === false, 'painel: 2ª fase terminada, resultados marcados como escondidos')
+ok(typeof ovClosed.issues === 'number', `painel só recebe o número de situações a resolver (${ovClosed.issues})`)
+ok(/SuperAdmin/.test(await errOf(`select public.superadmin_overview()`)), 'admin normal NÃO abre o ecrã do SuperAdmin')
+ok((await val(`select public.admin_gala_data()`)).error === 'before_gala', 'gala verdadeira fechada antes do dia da gala')
+await asUser(superId)
+const res2 = await val(`select public.superadmin_overview()`)
+ok(
+  res2.ok === true && res2.categories.length === 6 && res2.categories.flatMap((k) => k.finalists).length === 30 &&
+    res2.categories.flatMap((k) => k.finalists).filter((f) => f.votes === 1).length === 6,
+  'SuperAdmin vê os 30 finalistas com os votos (6 com 1 voto)',
+)
+ok(ovClosed.issues === res2.issues.filter((i) => i.kind === 'tie').length + new Set(res2.issues.filter((i) => i.kind === 'multi').map((i) => i.candidate_id)).size,
+  'o número do painel bate certo com as situações do SuperAdmin')
 await asAnon('10.5.5.5')
 st = await val(`select public.get_public_state()`)
 ok(st.phase === 'awaiting_gala', `após fecho: ${st.phase}`)
@@ -389,7 +432,22 @@ ok((await tryPublish()) === false, 'sem dia da gala definido, não deixa publica
 await db.exec(`update public.event_settings set gala_at = now() + interval '3 days' where id;`)
 ok((await tryPublish()) === false, 'antes do dia da gala, não deixa publicar')
 await db.exec(`update public.event_settings set gala_at = now() where id;`)
-ok((await tryPublish()) === true, 'no dia da gala, deixa publicar')
+ok(await resolveAll(), 'SuperAdmin resolve as situações (cada pessoa ganha no máximo uma categoria)')
+{
+  // aqui as 6 categorias têm os mesmos 5 finalistas: é impossível não repetir ninguém
+  await asUser(superId)
+  const o = await val(`select public.superadmin_overview()`)
+  const winners = o.categories.map((k) => k.finalists.find((f) => f.is_winner)?.candidate_id)
+  ok(o.issues.length === 0 && new Set(winners).size === 5 && winners.every(Boolean), 'impossível cumprir: fica resolvido só com a escolha explícita em todas as categorias')
+}
+await asUser(adminId)
+ok((await val(`select public.admin_overview()`)).issues === 0, 'painel: sem situações a resolver')
+ok(/Só o Super Admin tem permissão/.test(await tryPublish()), 'admin normal NÃO publica (só o Super Admin)')
+ok(/SuperAdmin/.test(await errOf(`select public.superadmin_publish_results()`)), 'admin normal NÃO usa a publicação do SuperAdmin')
+await asUser(superId)
+ok((await val(`select public.superadmin_publish_results()`)).ok === true, 'no dia da gala, o SuperAdmin publica')
+await asUser(adminId)
+ok((await db.query(`select * from public.admin_results(2)`)).rows.length === 30, 'depois de publicar, os resultados da 2ª fase ficam visíveis aos administradores')
 await asAnon('10.6.6.6')
 pub = await val(`select public.get_public_results()`)
 const cat0 = pub.categories[0]
@@ -458,55 +516,135 @@ await asUser(adminId)
 r = await val(`select public.admin_set_finalists($1::jsonb)`, [JSON.stringify(sel3)])
 ok(r.ok === true, 'depois de desativar a categoria sem votos, aprova normalmente')
 
-// ---- empate no 1.º lugar da 2ª fase: os administradores escolhem o(s) vencedor(es)
+// ---- SURPRESA: empates no 1º lugar e pessoas a ganhar duas categorias. Resolve a pessoa de fora (SuperAdmin)
+console.log('\n— Situações a resolver (SuperAdmin) —')
 await asSuper()
 await db.exec(`delete from public.vote_tallies where phase = 2`)
-// categoria 0: 2 empatados no topo (5 e 5) e um com 2; as outras: um vencedor claro
-await db.query(`insert into public.vote_tallies values (2, $1, $2, 5), (2, $1, $3, 5), (2, $1, $4, 2)`, [c0, sel3[c0][0], sel3[c0][1], sel3[c0][2]])
-for (const c of cats.filter((x) => x !== c0 && sel3[x]?.length)) await db.query(`insert into public.vote_tallies values (2, $1, $2, 7)`, [c, sel3[c][0]])
+// categoria 0: 2 empatados no topo (5 e 5) e um com 2
+const [tA, tB, tC] = sel3[c0]
+await db.query(`insert into public.vote_tallies values (2, $1, $2, 5), (2, $1, $3, 5), (2, $1, $4, 2)`, [c0, tA, tB, tC])
+// uma pessoa (X) em 1º lugar em duas categorias (p e q)
+const rest = cats.filter((x) => x !== c0 && sel3[x]?.length)
+let X = null, p = null, q = null
+for (const a of rest)
+  for (const b of rest)
+    if (!X && a !== b) {
+      const shared = sel3[a].find((id) => sel3[b].includes(id) && id !== tA && id !== tB)
+      if (shared) [X, p, q] = [shared, a, b]
+    }
+ok(X !== null, 'cenário: há uma pessoa finalista em duas categorias')
+await db.query(`insert into public.vote_tallies values (2, $1, $2, 7), (2, $3, $2, 6)`, [p, X, q])
+// nas outras categorias: um vencedor claro e diferente de todos
+const usedW = new Set([tA, tB, X])
+const otherWinner = {}
+for (const c of rest.filter((x) => x !== p && x !== q)) {
+  const w = sel3[c].find((id) => !usedW.has(id))
+  if (!w) continue // sem ninguém livre: esta categoria fica sem votos (sem vencedor)
+  usedW.add(w)
+  otherWinner[c] = w
+  await db.query(`insert into public.vote_tallies values (2, $1, $2, 7)`, [c, w])
+}
+// em q, um segundo lugar livre (que sobe se X ficar com p)
+const qSecond = sel3[q].find((id) => !usedW.has(id))
+ok(!!qSecond, 'cenário: em q há um segundo lugar livre')
+await db.query(`insert into public.vote_tallies values (2, $1, $2, 3)`, [q, qSecond])
 await db.exec(`update public.event_settings set phase2_closes_at = now() - interval '1 minute', gala_at = now() where id`)
+
+// o administrador normal só sabe que há 2 situações (1 empate + 1 pessoa repetida), sem nomes
 await asUser(adminId)
 let ovW = await val(`select public.admin_overview()`)
-ok(JSON.stringify(ovW.winner_ties) === JSON.stringify([c0]), 'painel sinaliza o empate no 1.º lugar (só nessa categoria)')
-let res2w = (await db.query(`select * from public.admin_results(2) where category_id = $1`, [c0])).rows
-ok(res2w.filter((x) => x.is_winner).length === 0, 'antes de decidir, nenhum dos empatados aparece como vencedor')
-let pubBlocked = false
-try {
-  await db.exec(`update public.event_settings set results_published = true where id`)
-} catch (e) {
-  pubBlocked = /empates no 1/.test(e.message)
+const xName = cands.find((c) => c.id === X).name
+ok(ovW.issues === 2 && ovW.winner_ties.length === 0, `painel: 2 situações a resolver (${ovW.issues})`)
+ok(!JSON.stringify(ovW).includes(X) && !JSON.stringify(ovW).includes(xName), 'o painel não revela quem está envolvido')
+ok((await db.query(`select * from public.admin_results(2)`)).rows.length === 0, 'admin normal continua sem ver os resultados da 2ª fase')
+ok(/SuperAdmin/.test(await errOf(`select public.superadmin_overview()`)), 'admin normal NÃO abre o ecrã do SuperAdmin')
+ok(/SuperAdmin/.test(await errOf(`select public.superadmin_set_winner($1, $2)`, [c0, tA])), 'admin normal NÃO escolhe vencedores')
+ok(/does not exist|não existe/.test(await errOf(`select public.admin_set_winners($1, '[]'::jsonb)`, [c0])), 'a antiga escolha pelos administradores já não existe')
+ok((await val(`select public.admin_gala_data()`)).error === 'issues', 'gala verdadeira fechada enquanto houver situações a resolver')
+ok(/situação a resolver/.test(await errOf(`update public.event_settings set results_published = true where id`)), 'não deixa publicar com situações a resolver')
+await asAnon('10.9.9.8')
+ok(!!(await errOf(`select public.superadmin_overview()`)), 'anónimo NÃO abre o ecrã do SuperAdmin')
+ok(!!(await errOf(`select public.winner_issues()`)), 'anónimo NÃO vê as situações')
+await asUser(otherId)
+ok(/SuperAdmin/.test(await errOf(`select public.superadmin_overview()`)), 'utilizador sem ser admin NÃO abre o ecrã do SuperAdmin')
+
+// a pessoa de fora vê nomes e votos e resolve
+await asUser(superId)
+ok((await val(`select public.is_superadmin()`)) === true, 'SuperAdmin reconhecido')
+let so = await val(`select public.superadmin_overview()`)
+const kindsOf = (o) => o.issues.map((i) => i.kind).sort().join(',')
+ok(so.ok === true && kindsOf(so) === 'multi,multi,tie', `SuperAdmin vê o empate e a pessoa repetida (${kindsOf(so)})`)
+ok(
+  so.issues.filter((i) => i.kind === 'multi').every((i) => i.candidate_id === X) &&
+    so.issues.filter((i) => i.kind === 'multi').map((i) => i.category_id).sort().join() === [p, q].sort().join(),
+  'a pessoa repetida aparece nas duas categorias certas',
+)
+const k0 = so.categories.find((k) => k.category_id === c0)
+ok(k0.finalists[0].votes === 5 && k0.finalists[1].votes === 5 && !k0.finalists.some((f) => f.is_winner), 'empate: nenhum vencedor até escolher')
+r = await val(`select public.superadmin_set_winner($1, $2)`, [c0, cands[19].id])
+ok(r.ok === false && /não é finalista/.test(r.error), 'não deixa escolher quem não é finalista da categoria')
+so = await val(`select public.superadmin_set_winner($1, $2)`, [c0, tB])
+ok(so.ok === true && kindsOf(so) === 'multi,multi' && so.categories.find((k) => k.category_id === c0).finalists.find((f) => f.is_winner).candidate_id === tB,
+  'escolhe o vencedor do empate: fica só a pessoa repetida')
+// conflito em cascata: em q, sobe alguém que já ganha outra categoria → aviso logo
+const cascadeCat = Object.keys(otherWinner).find((c) => sel3[q].includes(otherWinner[c]))
+if (cascadeCat) {
+  so = await val(`select public.superadmin_set_winner($1, $2)`, [q, otherWinner[cascadeCat]])
+  ok(so.issues.length === 2 && so.issues.every((i) => i.kind === 'multi' && i.candidate_id === otherWinner[cascadeCat]), 'cascata: quem sobe e já ganha outra categoria é sinalizado logo')
 }
-ok(pubBlocked, 'não deixa publicar com empates por decidir')
-r = await val(`select public.admin_set_winners($1, $2::jsonb)`, [c0, JSON.stringify([sel3[c0][2]])])
-ok(r.ok === false, 'não deixa escolher quem não está empatado no 1.º lugar')
-r = await val(`select public.admin_set_winners($1, $2::jsonb)`, [cats[3], JSON.stringify([sel3[cats[3]][0]])])
-ok(r.ok === false && /não tem empate/.test(r.error), 'não deixa decidir numa categoria sem empate')
-r = await val(`select public.admin_set_winners($1, $2::jsonb)`, [c0, JSON.stringify([sel3[c0][1]])])
-ok(r.ok === true, 'administrador escolhe 1 vencedor entre os empatados')
-ovW = await val(`select public.admin_overview()`)
-res2w = (await db.query(`select * from public.admin_results(2) where category_id = $1`, [c0])).rows
+so = await val(`select public.superadmin_set_winner($1, $2)`, [q, qSecond])
+ok(so.ok === true && so.issues.length === 0, 'X fica com p; em q sobe o seguinte: tudo resolvido')
+so = await val(`select public.superadmin_set_winner($1, null)`, [q])
+ok(kindsOf(so) === 'multi,multi', 'voltar ao mais votado faz reaparecer a situação')
+so = await val(`select public.superadmin_set_winner($1, $2)`, [q, qSecond])
+
+// registo de decisões (auditoria): guardado, mas ninguém do site o consegue ler
+await asSuper()
+const audit = (await db.query(`select situacoes, escolha from public.winner_audit order by id`)).rows
+const tieAudit = audit.find((a) => a.situacoes.some((s) => s.startsWith('Empate no 1º lugar')))
+ok(audit.length >= 5 && tieAudit && /votos/.test(tieAudit.situacoes.join()) && /escolhido .* \(\d+ votos\)/.test(tieAudit.escolha), `registo guarda situações e escolhas (${audit.length} linhas)`)
+ok(audit.some((a) => a.situacoes.some((s) => s.includes(' em 1º lugar em ') && s.includes(' e '))), 'registo descreve a pessoa em 1º em duas categorias')
+for (const [who, id] of [['admin', adminId], ['Super Admin', superId]]) {
+  await asUser(id)
+  ok(!!(await errOf(`select * from public.winner_audit`)), `${who} NÃO lê o registo`)
+  ok(!!(await errOf(`insert into public.winner_audit (escolha) values ('x')`)), `${who} NÃO escreve no registo`)
+  ok(!!(await errOf(`select public.issues_text()`)), `${who} NÃO usa a função do registo`)
+}
+await asAnon('10.9.9.7')
+ok(!!(await errOf(`select * from public.winner_audit`)), 'anónimo NÃO lê o registo')
+
+// já sem situações: gala verdadeira e publicação
+await asUser(adminId)
+ok((await val(`select public.admin_overview()`)).issues === 0, 'painel: sem situações')
+ok((await db.query(`select * from public.admin_results(2)`)).rows.length === 0, 'mesmo resolvido, o admin normal continua sem ver os resultados')
+ok((await val(`select public.admin_gala_data()`)).error === 'superadmin', 'gala verdadeira: o admin normal precisa da palavra-passe do SuperAdmin')
+await asUser(superId)
+const gala = await val(`select public.admin_gala_data()`)
+await asUser(adminId)
+const galaWin = (c) => gala.rows.filter((x) => x.category_id === c && x.is_winner).map((x) => x.candidate_id)
 ok(
-  ovW.winner_ties.length === 0 &&
-    res2w
-      .filter((x) => x.is_winner)
-      .map((x) => x.candidate_id)
-      .join() === sel3[c0][1],
-  'fica decidido: só o escolhido é vencedor',
+  gala.ok === true && galaWin(c0).join() === tB && galaWin(p).join() === X && galaWin(q).join() === qSecond && [c0, p, q, ...Object.keys(otherWinner)].every((c) => galaWin(c).length === 1),
+  'gala verdadeira no dia da gala: um vencedor por categoria, os escolhidos',
 )
-r = await val(`select public.admin_set_winners($1, $2::jsonb)`, [c0, JSON.stringify([sel3[c0][0], sel3[c0][1]])])
-ok(r.ok === false && /único vencedor/.test(r.error), 'não deixa escolher dois vencedores (há sempre um só)')
-r = await val(`select public.admin_set_winners($1, $2::jsonb)`, [c0, JSON.stringify([sel3[c0][0]])])
-ok(
-  r.ok === true && (await db.query(`select * from public.admin_results(2) where category_id = $1 and is_winner`, [c0])).rows.length === 1,
-  'pode mudar a escolha antes de publicar',
-)
-await db.exec(`update public.event_settings set results_published = true where id`)
+await asSuper()
+await db.exec(`update public.event_settings set gala_at = now() + interval '1 day' where id`)
+await asUser(adminId)
+ok((await val(`select public.admin_gala_data()`)).error === 'before_gala', 'antes do dia da gala, a gala verdadeira não abre')
+await asSuper()
+await db.exec(`update public.event_settings set gala_at = now() where id`)
+await asUser(superId)
+ok((await val(`select public.superadmin_publish_results()`)).ok === true, 'resolvido: o SuperAdmin publica')
+await asUser(adminId)
+ok((await val(`select public.admin_gala_data()`)).ok === true, 'depois de publicar, a gala abre para qualquer admin')
 await asAnon('10.9.9.9')
 const pubW = await val(`select public.get_public_results()`)
-ok(pubW.categories.find((k) => k.category_id === c0).finalists.filter((f) => f.winner).length === 1, 'página pública mostra o vencedor escolhido')
+const pubWin = (c) => pubW.categories.find((k) => k.category_id === c).finalists.filter((f) => f.winner)
+ok(pubWin(c0).length === 1 && pubWin(q).length === 1 && pubWin(p).length === 1, 'página pública: um vencedor por categoria')
+await asUser(superId)
+ok(/publicados/.test((await val(`select public.superadmin_set_winner($1, $2)`, [c0, tA])).error), 'depois de publicar, os vencedores ficam fechados')
+ok(/publicados/.test((await val(`select public.superadmin_overview()`)).error), 'depois de publicar, o ecrã do SuperAdmin fecha')
 await asUser(adminId)
-r = await val(`select public.admin_set_winners($1, $2::jsonb)`, [c0, JSON.stringify([sel3[c0][1]])])
-ok(r.ok === false, 'depois de publicar, os vencedores ficam fechados')
+ok((await db.query(`select * from public.admin_results(2)`)).rows.length > 0, 'depois de publicar, os administradores veem os resultados')
 await asSuper()
 await db.exec(`update public.event_settings set results_published = false where id`)
 
@@ -514,14 +652,6 @@ await db.exec(`update public.event_settings set results_published = false where 
 // ---- tipos de categoria: Todas as fases, Apenas 2ª fase e Prémio secreto
 // =============================================================================
 console.log('\n— Tipos de categoria —')
-const errOf = async (sql, params) => {
-  try {
-    await db.query(sql, params)
-    return null
-  } catch (e) {
-    return e.message
-  }
-}
 await asUser(adminId)
 ok(
   /tipo da categoria/.test(await errOf(`update public.categories set kind = 'phase2' where id = $1`, [cats[5]])),
@@ -696,11 +826,27 @@ const S2 = await val(`insert into public.categories (slug, name, sort_order, kin
 let ovS = await val(`select public.admin_overview()`)
 ok(JSON.stringify(ovS.secret_missing) === JSON.stringify([S2]) && ovS.winner_ties.length === 0, 'painel sinaliza o prémio secreto sem vencedor escrito')
 const pubErr = await errOf(`update public.event_settings set results_published = true where id`)
-ok(/prémio secreto/.test(pubErr ?? ''), 'não deixa publicar com um prémio secreto sem vencedor')
+ok(/prémio secreto|situação a resolver/.test(pubErr ?? ''), 'não deixa publicar com um prémio secreto sem vencedor')
 await db.query(`update public.categories set secret_winner = 'João Convidado' where id = $1`, [S2])
 ovS = await val(`select public.admin_overview()`)
 ok(ovS.secret_missing.length === 0, 'com o vencedor escrito, o aviso desaparece')
-ok(!(await errOf(`update public.event_settings set results_published = true where id`)), 'publica com os prémios secretos preenchidos')
+ok(await resolveAll(), 'SuperAdmin deixa um vencedor diferente em cada categoria')
+// o vencedor de uma categoria votada é também o vencedor escrito de um prémio secreto
+await asUser(superId)
+const soK = await val(`select public.superadmin_set_winner($1, null)`, [P]) // volta ao mais votado
+const winP = soK.categories.find((k) => k.category_id === P).finalists.find((f) => f.is_winner)
+await asUser(adminId)
+await db.query(`update public.categories set secret_winner = $2 where id = $1`, [S2, winP.name.toUpperCase()])
+ok((await val(`select public.admin_overview()`)).issues === 1, 'quem ganha o prémio secreto e também uma categoria conta como situação')
+await asUser(superId)
+ok((await val(`select public.superadmin_overview()`)).issues.some((i) => i.kind === 'secret' && i.category_id === P), 'SuperAdmin vê a situação na categoria votada')
+ok(await resolveAll(), 'fica com o prémio secreto; na categoria sobe o seguinte')
+await asUser(adminId)
+await db.query(`update public.categories set secret_winner = 'João Convidado' where id = $1`, [S2])
+ok(await resolveAll(), 'tudo resolvido outra vez')
+await asUser(superId)
+ok((await val(`select public.superadmin_publish_results()`)).ok === true, 'publica com os prémios secretos preenchidos')
+await asUser(adminId)
 await asAnon('10.20.0.6')
 const pubK = await val(`select public.get_public_results()`)
 const kinds = pubK.categories.map((c) => c.kind).join(',')

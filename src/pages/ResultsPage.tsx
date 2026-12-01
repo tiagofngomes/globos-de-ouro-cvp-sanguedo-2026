@@ -53,8 +53,8 @@ export function ResultsPage() {
 
       <div className="mx-auto mt-10 grid max-w-5xl grid-cols-1 gap-5 md:grid-cols-2">
         {data.categories?.map((c, i) => {
+          // só o vencedor (os outros finalistas não aparecem)
           const winners = c.finalists.filter((f) => f.winner)
-          const others = c.finalists.filter((f) => !f.winner)
           return (
             <motion.article
               key={c.category_id}
@@ -85,18 +85,6 @@ export function ResultsPage() {
                   </div>
                 ))}
               </div>
-              {others.length > 0 && (
-                <div className="mt-4">
-                  <div className="text-[10px] uppercase tracking-[0.3em] text-gold-100/40">Finalistas</div>
-                  <div className="mt-2 flex flex-wrap gap-2">
-                    {others.map((f) => (
-                      <span key={f.candidate_id} className="rounded-full border border-white/10 bg-white/[.03] px-3 py-1 text-xs text-gold-50/70">
-                        {f.name}
-                      </span>
-                    ))}
-                  </div>
-                </div>
-              )}
             </motion.article>
           )
         })}
