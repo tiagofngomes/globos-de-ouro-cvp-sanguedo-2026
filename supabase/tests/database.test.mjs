@@ -65,7 +65,8 @@ const asAnon = async (ip = '10.0.0.1') => {
     `reset role; select set_config('request.jwt.claim.sub', '', false); select set_config('request.headers', '{"x-forwarded-for":"${ip}, 172.0.0.1"}', false); set role anon;`,
   )
 }
-const asSuper = () => db.exec(`reset role;`)
+// dono da base de dados (manutenção direta): sem utilizador do site
+const asSuper = () => db.exec(`reset role; select set_config('request.jwt.claim.sub', '', false);`)
 const asUser = async (uid) => {
   await db.exec(`reset role; select set_config('request.jwt.claim.sub', '${uid}', false); set role authenticated;`)
 }
@@ -375,17 +376,25 @@ const errOf = async (sql, params) => {
     return e.message
   }
 }
-// O SuperAdmin escolhe um vencedor por categoria sem ninguém repetido (nem o vencedor de um prémio secreto)
+// referência opaca de uma pessoa no ecrã do Super Admin (lida como dono da base de dados, só nos testes)
+const tokOf = async (candidateId, back) => {
+  await asSuper()
+  const t = (await db.query(`select token from public.resolver_aliases where candidate_id = $1`, [candidateId])).rows[0]?.token ?? null
+  if (back) await asUser(back)
+  return t
+}
+const norm = (x) => x.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().replace(/\s+/g, ' ').trim()
+// O Super Admin escolhe um vencedor por categoria sem ninguém repetido (os nomes que vê são os de substituição)
 const resolveAll = async () => {
   await asUser(superId)
   let o = await val(`select public.superadmin_overview()`)
   if (!o.ok) return false
-  const used = new Set(o.secrets.map((x) => (x.winner ?? '').toLowerCase()))
+  const used = new Set()
   for (const k of o.categories) {
     // sem ninguém livre (impossível cumprir): fica a escolha explícita do mais votado
     const pick = k.finalists.find((f) => !used.has(f.name.toLowerCase())) ?? k.finalists[0]
     used.add(pick.name.toLowerCase())
-    o = await val(`select public.superadmin_set_winner($1, $2)`, [k.category_id, pick.candidate_id])
+    o = await val(`select public.superadmin_set_winner($1, $2)`, [k.category_id, pick.token])
     if (!o.ok) return false
   }
   return o.issues.length === 0
@@ -411,7 +420,7 @@ ok(
     res2.categories.flatMap((k) => k.finalists).filter((f) => f.votes === 1).length === 6,
   'SuperAdmin vê os 30 finalistas com os votos (6 com 1 voto)',
 )
-ok(ovClosed.issues === res2.issues.filter((i) => i.kind === 'tie').length + new Set(res2.issues.filter((i) => i.kind === 'multi').map((i) => i.candidate_id)).size,
+ok(ovClosed.issues === res2.issues.filter((i) => i.kind === 'tie').length + new Set(res2.issues.filter((i) => i.kind === 'multi').map((i) => i.token)).size,
   'o número do painel bate certo com as situações do SuperAdmin')
 await asAnon('10.5.5.5')
 st = await val(`select public.get_public_state()`)
@@ -437,8 +446,10 @@ ok(await resolveAll(), 'SuperAdmin resolve as situações (cada pessoa ganha no 
   // aqui as 6 categorias têm os mesmos 5 finalistas: é impossível não repetir ninguém
   await asUser(superId)
   const o = await val(`select public.superadmin_overview()`)
-  const winners = o.categories.map((k) => k.finalists.find((f) => f.is_winner)?.candidate_id)
-  ok(o.issues.length === 0 && new Set(winners).size === 5 && winners.every(Boolean), 'impossível cumprir: fica resolvido só com a escolha explícita em todas as categorias')
+  await asSuper()
+  const dec = (await db.query(`select count(distinct category_id)::int c, count(distinct candidate_id)::int p from public.finalists where declared_winner`)).rows[0]
+  await asUser(superId)
+  ok(o.issues.length === 0 && o.categories.length === 0 && dec.c === 6 && dec.p === 5, 'impossível cumprir: fica resolvido só com a escolha explícita em todas as categorias (e o ecrã deixa de mostrar o que quer que seja)')
 }
 await asUser(adminId)
 ok((await val(`select public.admin_overview()`)).issues === 0, 'painel: sem situações a resolver')
@@ -453,6 +464,22 @@ pub = await val(`select public.get_public_results()`)
 const cat0 = pub.categories[0]
 ok(pub.published && cat0.finalists.filter((f) => f.winner).length === 1 && cat0.finalists[0].winner, 'resultados publicados com vencedor')
 ok(!JSON.stringify(pub).includes('"votes"'), 'resultados públicos não revelam número de votos')
+ok(pub.categories.every((k) => k.finalists.every((f) => f.winner)), 'resultados públicos só trazem os vencedores (nem a ordem dos outros finalistas)')
+
+// ---- depois de publicar, fica tudo fechado (ninguém do site consegue "javardar")
+await asUser(adminId)
+r = await val(`select public.admin_reset_votes(2, 'APAGAR')`)
+ok(r.ok === false && /publicados/.test(r.error), 'depois de publicar: ninguém apaga os votos')
+ok(/Só o Super Admin/.test(await errOf(`update public.event_settings set results_published = false where id`)), 'depois de publicar: admin normal não oculta os resultados')
+ok(/publicados/.test(await errOf(`update public.candidates set name = name || ' X' where id = $1`, [cands[0].id])), 'depois de publicar: ninguém muda o nome de um candidato')
+ok(/publicados/.test(await errOf(`insert into public.candidates (name) values ('Novo Depois')`)), 'depois de publicar: ninguém cria candidatos')
+ok(/publicados/.test(await errOf(`delete from public.candidates where id = $1`, [cands[19].id])), 'depois de publicar: ninguém apaga candidatos')
+ok(/publicados/.test(await errOf(`update public.categories set name = name || ' X' where id = $1`, [cats[0]])), 'depois de publicar: ninguém muda o nome de uma categoria')
+ok(/publicados/.test(await errOf(`insert into public.categories (slug, name) values ('depois', 'Prémio Depois')`)), 'depois de publicar: ninguém cria categorias')
+ok(!(await errOf(`update public.categories set sort_order = sort_order where id = $1`, [cats[0]])), 'depois de publicar: a ordem continua a poder mudar')
+await asUser(superId)
+ok(!(await errOf(`update public.event_settings set results_published = false where id`)), 'o Super Admin pode ocultar os resultados')
+await asUser(adminId)
 
 // ---- reset de testes
 await asUser(adminId)
@@ -558,7 +585,7 @@ ok(ovW.issues === 2 && ovW.winner_ties.length === 0, `painel: 2 situações a re
 ok(!JSON.stringify(ovW).includes(X) && !JSON.stringify(ovW).includes(xName), 'o painel não revela quem está envolvido')
 ok((await db.query(`select * from public.admin_results(2)`)).rows.length === 0, 'admin normal continua sem ver os resultados da 2ª fase')
 ok(/SuperAdmin/.test(await errOf(`select public.superadmin_overview()`)), 'admin normal NÃO abre o ecrã do SuperAdmin')
-ok(/SuperAdmin/.test(await errOf(`select public.superadmin_set_winner($1, $2)`, [c0, tA])), 'admin normal NÃO escolhe vencedores')
+ok(/SuperAdmin/.test(await errOf(`select public.superadmin_set_winner($1, $2)`, [c0, 'qualquer'])), 'admin normal NÃO escolhe vencedores')
 ok(/does not exist|não existe/.test(await errOf(`select public.admin_set_winners($1, '[]'::jsonb)`, [c0])), 'a antiga escolha pelos administradores já não existe')
 ok((await val(`select public.admin_gala_data()`)).error === 'issues', 'gala verdadeira fechada enquanto houver situações a resolver')
 ok(/situação a resolver/.test(await errOf(`update public.event_settings set results_published = true where id`)), 'não deixa publicar com situações a resolver')
@@ -574,29 +601,83 @@ ok((await val(`select public.is_superadmin()`)) === true, 'SuperAdmin reconhecid
 let so = await val(`select public.superadmin_overview()`)
 const kindsOf = (o) => o.issues.map((i) => i.kind).sort().join(',')
 ok(so.ok === true && kindsOf(so) === 'multi,multi,tie', `SuperAdmin vê o empate e a pessoa repetida (${kindsOf(so)})`)
+// ---- proteção de identidade: o ecrã do Super Admin nunca recebe nomes nem ids verdadeiros
+{
+  const json = JSON.stringify(so)
+  ok(!cands.some((c) => json.includes(c.name) || json.includes(c.id)), 'o ecrã do Super Admin não recebe nenhum nome nem id verdadeiro')
+  await asSuper()
+  const al = (await db.query(`select first_name, last_name from public.resolver_aliases`)).rows
+  const nFin = await val(`select count(distinct candidate_id)::int from public.finalists`)
+  const words = new Set(cands.flatMap((c) => norm(c.name).split(' ')))
+  await asUser(superId)
+  ok(al.length === nFin, `todos os finalistas recebem logo um nome de substituição (${al.length} de ${nFin})`)
+  ok(al.every((a) => !words.has(norm(a.first_name)) && !words.has(norm(a.last_name))), 'nenhuma palavra dos nomes de substituição existe nos nomes verdadeiros')
+  ok(new Set(al.map((a) => a.first_name)).size === al.length && new Set(al.map((a) => a.last_name)).size === al.length, 'nenhum primeiro nome nem apelido se repete')
+  ok(so.categories.flatMap((k) => k.finalists).every((f) => /^\S+ \S+$/.test(f.name)), 'cada nome de substituição tem primeiro nome e apelido')
+  const again = await val(`select public.superadmin_overview()`)
+  const names = (o) => JSON.stringify(o.categories.flatMap((k) => k.finalists.map((f) => f.token + f.name)).sort())
+  ok(names(again) === names(so), 'sair e voltar a entrar: os mesmos nomes de substituição')
+  {
+    // um candidato verdadeiro com uma palavra igual a um nome de substituição: esse nome é trocado sozinho
+    await asSuper()
+    const victim = (await db.query(`select candidate_id, first_name, last_name from public.resolver_aliases limit 1`)).rows[0]
+    const ghost = await val(`insert into public.candidates (name, active) values ($1, false) returning id`, [`${victim.first_name} Teste`])
+    await asUser(superId)
+    const after = await val(`select public.superadmin_overview()`)
+    await asSuper()
+    const now = (await db.query(`select first_name, last_name from public.resolver_aliases where candidate_id = $1`, [victim.candidate_id])).rows[0]
+    const others = (await db.query(`select count(*)::int n from public.resolver_aliases where candidate_id <> $1`, [victim.candidate_id])).rows[0].n
+    await db.query(`delete from public.candidates where id = $1`, [ghost])
+    await asUser(superId)
+    ok(after.ok && now && now.first_name !== victim.first_name && others === al.length - 1, 'um nome real igual a um de substituição: só esse é trocado, automaticamente')
+    so = after
+  }
+  const shown = new Set(so.categories.map((k) => k.category_id))
+  ok([c0, p, q].every((c) => shown.has(c)), 'o ecrã mostra as categorias em conflito')
+  const quiet = cats.filter((c) => !shown.has(c))
+  ok(quiet.length >= 1, `categorias sem nada a ver com o conflito ficam escondidas (${quiet.length})`)
+}
+const tX = await tokOf(X, superId)
 ok(
-  so.issues.filter((i) => i.kind === 'multi').every((i) => i.candidate_id === X) &&
+  so.issues.filter((i) => i.kind === 'multi').every((i) => i.token === tX) &&
     so.issues.filter((i) => i.kind === 'multi').map((i) => i.category_id).sort().join() === [p, q].sort().join(),
   'a pessoa repetida aparece nas duas categorias certas',
 )
 const k0 = so.categories.find((k) => k.category_id === c0)
 ok(k0.finalists[0].votes === 5 && k0.finalists[1].votes === 5 && !k0.finalists.some((f) => f.is_winner), 'empate: nenhum vencedor até escolher')
+r = await val(`select public.superadmin_set_winner($1, $2)`, [c0, 'referencia-inventada'])
+ok(r.ok === false && /não é finalista/.test(r.error), 'não deixa escolher com uma referência inventada')
 r = await val(`select public.superadmin_set_winner($1, $2)`, [c0, cands[19].id])
-ok(r.ok === false && /não é finalista/.test(r.error), 'não deixa escolher quem não é finalista da categoria')
-so = await val(`select public.superadmin_set_winner($1, $2)`, [c0, tB])
-ok(so.ok === true && kindsOf(so) === 'multi,multi' && so.categories.find((k) => k.category_id === c0).finalists.find((f) => f.is_winner).candidate_id === tB,
+ok(r.ok === false && /não é finalista/.test(r.error), 'não deixa escolher com o id verdadeiro de uma pessoa')
+const tokB = await tokOf(tB, superId)
+so = await val(`select public.superadmin_set_winner($1, $2)`, [c0, tokB])
+ok(so.ok === true && kindsOf(so) === 'multi,multi' && so.categories.find((k) => k.category_id === c0).finalists.find((f) => f.is_winner).token === tokB,
   'escolhe o vencedor do empate: fica só a pessoa repetida')
-// conflito em cascata: em q, sobe alguém que já ganha outra categoria → aviso logo
+// conflito em cascata: em q, sobe alguém que já ganha outra categoria → aviso logo, e essa categoria já vinha no ecrã
 const cascadeCat = Object.keys(otherWinner).find((c) => sel3[q].includes(otherWinner[c]))
 if (cascadeCat) {
-  so = await val(`select public.superadmin_set_winner($1, $2)`, [q, otherWinner[cascadeCat]])
-  ok(so.issues.length === 2 && so.issues.every((i) => i.kind === 'multi' && i.candidate_id === otherWinner[cascadeCat]), 'cascata: quem sobe e já ganha outra categoria é sinalizado logo')
+  ok(so.categories.some((k) => k.category_id === cascadeCat), 'a categoria que pode entrar por cascata já vem no ecrã (com nomes de substituição)')
+  const tC = await tokOf(otherWinner[cascadeCat], superId)
+  so = await val(`select public.superadmin_set_winner($1, $2)`, [q, tC])
+  ok(so.issues.length === 2 && so.issues.every((i) => i.kind === 'multi' && i.token === tC), 'cascata: quem sobe e já ganha outra categoria é sinalizado logo')
+  ok(!cands.some((c) => JSON.stringify(so).includes(c.name)), 'cascata: continua sem nenhum nome verdadeiro')
 }
-so = await val(`select public.superadmin_set_winner($1, $2)`, [q, qSecond])
-ok(so.ok === true && so.issues.length === 0, 'X fica com p; em q sobe o seguinte: tudo resolvido')
+const tQ2 = await tokOf(qSecond, superId)
+so = await val(`select public.superadmin_set_winner($1, $2)`, [q, tQ2])
+ok(so.ok === true && so.issues.length === 0 && so.categories.length === 0, 'X fica com p; em q sobe o seguinte: tudo resolvido, e o ecrã deixa de mostrar o que quer que seja')
 so = await val(`select public.superadmin_set_winner($1, null)`, [q])
 ok(kindsOf(so) === 'multi,multi', 'voltar ao mais votado faz reaparecer a situação')
-so = await val(`select public.superadmin_set_winner($1, $2)`, [q, qSecond])
+so = await val(`select public.superadmin_set_winner($1, $2)`, [q, tQ2])
+{
+  // categoria sem nada a ver: o Super Admin não consegue mexer
+  const free = Object.keys(otherWinner).find((c) => c !== cascadeCat)
+  if (free) {
+    const other = sel3[free].find((id) => id !== otherWinner[free])
+    const tO = await tokOf(other, superId)
+    r = await val(`select public.superadmin_set_winner($1, $2)`, [free, tO])
+    ok(r.ok === false && /nenhuma situação/.test(r.error), 'numa categoria sem conflito, o Super Admin não consegue mudar o vencedor')
+  }
+}
 
 // registo de decisões (auditoria): guardado, mas ninguém do site o consegue ler
 await asSuper()
@@ -617,9 +698,13 @@ for (const [who, id] of [['admin', adminId], ['Super Admin', superId]]) {
   ok(!!(await errOf(`insert into public.winner_audit (escolha) values ('x')`)), `${who} NÃO escreve no registo`)
   ok(!!(await errOf(`select public.issues_text()`)), `${who} NÃO usa a função do registo`)
   ok(!!(await errOf(`select public.audit_snapshot()`)), `${who} NÃO usa a fotografia do registo`)
+  ok(!!(await errOf(`select * from public.resolver_aliases`)), `${who} NÃO lê a correspondência dos nomes de substituição`)
+  ok(!!(await errOf(`select public.resolver_ensure_aliases()`)), `${who} NÃO cria nomes de substituição diretamente`)
+  ok(!!(await errOf(`select * from public.resolver_reach()`)), `${who} NÃO usa a função das categorias visíveis`)
 }
 await asAnon('10.9.9.7')
 ok(!!(await errOf(`select * from public.winner_audit`)), 'anónimo NÃO lê o registo')
+ok(!!(await errOf(`select * from public.resolver_aliases`)), 'anónimo NÃO lê a correspondência dos nomes de substituição')
 
 // já sem situações: gala verdadeira e publicação
 await asUser(adminId)
@@ -628,6 +713,12 @@ ok((await db.query(`select * from public.admin_results(2)`)).rows.length === 0, 
 ok((await val(`select public.admin_gala_data()`)).error === 'superadmin', 'gala verdadeira: o admin normal precisa da palavra-passe do SuperAdmin')
 await asUser(superId)
 const gala = await val(`select public.admin_gala_data()`)
+{
+  await asSuper()
+  const aliasNames = (await db.query(`select first_name || ' ' || last_name n from public.resolver_aliases`)).rows.map((x) => x.n)
+  ok(gala.rows.length > 0 && gala.rows.every((x) => cands.some((c) => c.name === x.candidate_name)) && !gala.rows.some((x) => aliasNames.includes(x.candidate_name)),
+    'a gala usa os nomes verdadeiros, nunca os de substituição')
+}
 await asUser(adminId)
 const galaWin = (c) => gala.rows.filter((x) => x.category_id === c && x.is_winner).map((x) => x.candidate_id)
 ok(
@@ -642,6 +733,9 @@ await asSuper()
 await db.exec(`update public.event_settings set gala_at = now() where id`)
 await asUser(superId)
 ok((await val(`select public.superadmin_publish_results()`)).ok === true, 'resolvido: o SuperAdmin publica')
+await asSuper()
+ok((await val(`select count(*)::int from public.resolver_aliases`)) === 0, 'ao publicar, os nomes de substituição são apagados')
+await asUser(superId)
 await asSuper()
 {
   const pubRow = (await db.query(`select escolha, classificacao from public.winner_audit order by id desc limit 1`)).rows[0]
@@ -847,8 +941,15 @@ ok(ovS.secret_missing.length === 0, 'com o vencedor escrito, o aviso desaparece'
 ok(await resolveAll(), 'SuperAdmin deixa um vencedor diferente em cada categoria')
 // o vencedor de uma categoria votada é também o vencedor escrito de um prémio secreto
 await asUser(superId)
-const soK = await val(`select public.superadmin_set_winner($1, null)`, [P]) // volta ao mais votado
-const winP = soK.categories.find((k) => k.category_id === P).finalists.find((f) => f.is_winner)
+await val(`select public.superadmin_set_winner($1, null)`, [P]) // volta ao mais votado
+// o nome verdadeiro de quem ganha P (lido como dono da base de dados: o ecrã do Super Admin nunca o mostra)
+await asSuper()
+const winP = {
+  name: await val(
+    `select c.name from public.category_winners() w join public.candidates c on c.id = w.candidate_id where w.category_id = $1 and w.is_winner`,
+    [P],
+  ),
+}
 await asUser(adminId)
 await db.query(`update public.categories set secret_winner = $2 where id = $1`, [S2, winP.name.toUpperCase()])
 ok((await val(`select public.admin_overview()`)).issues === 0, 'quem ganha um prémio secreto e também uma categoria votada NÃO gera situação (escrito à mão)')

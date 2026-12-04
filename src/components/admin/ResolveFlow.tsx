@@ -186,7 +186,7 @@ function SuperScreen({ session, onClose }: { session: SuperSession; onClose: () 
     const issues = ov?.issues ?? []
     const ties = [...new Set(issues.filter((i) => i.kind === 'tie').map((i) => i.category_id))]
     const multi = new Map<string, string[]>()
-    for (const i of issues.filter((x) => x.kind === 'multi' && x.candidate_id)) multi.set(i.candidate_id!, [...(multi.get(i.candidate_id!) ?? []), i.category_id])
+    for (const i of issues.filter((x) => x.kind === 'multi' && x.token)) multi.set(i.token!, [...(multi.get(i.token!) ?? []), i.category_id])
     return { ties, multi: [...multi.entries()] }
   }, [ov])
   const total = groups.ties.length + groups.multi.length
@@ -227,7 +227,7 @@ function SuperScreen({ session, onClose }: { session: SuperSession; onClose: () 
             {total > 0 &&
               (() => {
                 const catName = (id: string) => cats.find((c) => c.category_id === id)?.name ?? '?'
-                const personName = (id: string) => cats.flatMap((c) => c.finalists).find((f) => f.candidate_id === id)?.name ?? '?'
+                const personName = (id: string) => cats.flatMap((c) => c.finalists).find((f) => f.token === id)?.name ?? '?'
                 const sections: Section[] = [
                   ...groups.ties.map((id) => ({
                     key: `t-${id}`,
@@ -269,8 +269,8 @@ interface Section {
 function ResolveBoard({ sections, cats, onApply }: { sections: Section[]; cats: Cat[]; onApply: (picks: Array<[string, string]>) => Promise<void> }) {
   const ask = useConfirm()
   const byId = (id: string) => cats.find((c) => c.category_id === id)
-  const currentWinner = (c: Cat | undefined) => c?.finalists.find((f) => f.is_winner)?.candidate_id ?? null
-  const nameOf = (id: string) => cats.flatMap((c) => c.finalists).find((f) => f.candidate_id === id)?.name ?? '?'
+  const currentWinner = (c: Cat | undefined) => c?.finalists.find((f) => f.is_winner)?.token ?? null
+  const nameOf = (id: string) => cats.flatMap((c) => c.finalists).find((f) => f.token === id)?.name ?? '?'
   // escolhas feitas à mão; sem escolha, cada bloco começa com quem está à frente agora
   const [sel, setSel] = useState<Record<string, string>>({})
   const pick = (catId: string) => sel[catId] ?? currentWinner(byId(catId))
@@ -315,7 +315,7 @@ function ResolveBoard({ sections, cats, onApply }: { sections: Section[]; cats: 
       message: (
         <div className="space-y-1">
           {allBlocks.map((c) => {
-            const f = c.finalists.find((x) => x.candidate_id === pick(c.category_id))
+            const f = c.finalists.find((x) => x.token === pick(c.category_id))
             return (
               <p key={c.category_id}>
                 {c.name}: ganha <strong className="text-gold-100">{f?.name}</strong> ({plural(f?.votes ?? 0, 'voto', 'votos')}).
@@ -419,18 +419,18 @@ function CategoryBlock({
       </div>
       <ul className="space-y-1" role="radiogroup" aria-label={c.name}>
         {sorted.map((f) => {
-          const on = chosen === f.candidate_id
+          const on = chosen === f.token
           // empatados ficam com o mesmo lugar
           const place = 1 + sorted.filter((x) => x.votes > f.votes).length
           return (
-            <li key={f.candidate_id}>
+            <li key={f.token}>
               <label
                 className={cn(
                   'flex cursor-pointer items-center gap-2 rounded-lg border px-2.5 py-1.5 text-sm transition',
                   on ? 'border-gold-400/50 bg-gold-400/10 text-gold-50' : 'border-white/10 text-gold-50/70 hover:border-gold-400/25',
                 )}
               >
-                <input type="radio" name={`bloco-${c.category_id}`} checked={on} onChange={() => onChoose(f.candidate_id)} className="h-4 w-4 accent-[#e3b53a]" />
+                <input type="radio" name={`bloco-${c.category_id}`} checked={on} onChange={() => onChoose(f.token)} className="h-4 w-4 accent-[#e3b53a]" />
                 <span className="w-6 shrink-0 text-xs tabular-nums text-gold-100/50">{place}º</span>
                 <span className="min-w-0 flex-1 leading-snug">{f.name}</span>
                 <span className="shrink-0 whitespace-nowrap text-xs tabular-nums text-gold-100/50">{plural(f.votes, 'voto', 'votos')}</span>

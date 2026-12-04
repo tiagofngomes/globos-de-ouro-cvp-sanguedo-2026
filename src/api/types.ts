@@ -149,14 +149,19 @@ export interface FinalistRow {
 /** Gala verdadeira: só no dia da gala, com a 2ª fase terminada e sem situações a resolver. */
 export type GalaData = { ok: true; rows: ResultRow[] } | { ok: false; error: 'phase2_open' | 'before_gala' | 'issues' | 'superadmin' | string }
 
-/** Situação a resolver: empate no 1º lugar, pessoa em 1º em várias categorias, ou vencedor de um prémio secreto. */
+/** Situação a resolver: empate no 1º lugar, ou pessoa em 1º em várias categorias. */
 export interface WinnerIssue {
   kind: 'tie' | 'multi'
   category_id: string
-  candidate_id: string | null
+  /** referência opaca da pessoa (nunca o id verdadeiro) */
+  token: string | null
 }
 
-/** Ecrã da pessoa de fora (SuperAdmin): nomes e votos da 2ª fase, só para resolver situações. */
+/**
+ * Ecrã do Super Admin: só as categorias com situação a resolver (e as que podem entrar por causa
+ * de uma escolha), com os votos verdadeiros mas com nomes de substituição: o servidor nunca envia
+ * os nomes nem os ids verdadeiros.
+ */
 export interface SuperOverview {
   ok: boolean
   error?: string
@@ -166,18 +171,17 @@ export interface SuperOverview {
     kind: CategoryKind
     /** a pessoa de fora já escolheu o vencedor desta categoria */
     decided: boolean
-    /** do mais votado para o menos votado */
-    finalists: Array<{ candidate_id: string; name: string; votes: number; is_winner: boolean }>
+    /** do mais votado para o menos votado; token = referência opaca, name = nome de substituição */
+    finalists: Array<{ token: string; name: string; votes: number; is_winner: boolean }>
   }>
   issues?: WinnerIssue[]
-  secrets?: Array<{ category_id: string; name: string; winner: string | null }>
 }
 
 /** Sessão temporária da pessoa de fora: fecha-se ao sair do ecrã (a palavra-passe é pedida sempre). */
 export interface SuperSession {
   overview(): Promise<SuperOverview>
-  /** escolhe o vencedor de uma categoria (null: volta ao mais votado) */
-  setWinner(categoryId: string, candidateId: string | null): Promise<SuperOverview>
+  /** escolhe o vencedor de uma categoria pela referência opaca da pessoa (null: volta ao mais votado) */
+  setWinner(categoryId: string, token: string | null): Promise<SuperOverview>
   /** dados da gala verdadeira (antes da publicação, só com a conta do SuperAdmin) */
   galaData(): Promise<GalaData>
   /** publicar os resultados (só o SuperAdmin) */
