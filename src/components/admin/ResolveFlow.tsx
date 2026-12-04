@@ -7,7 +7,6 @@ import { plural } from '../../lib/format'
 import { Modal, Spinner, useConfirm, useToast } from '../ui/Feedback'
 
 type Cat = NonNullable<SuperOverview['categories']>[number]
-type Fin = Cat['finalists'][number]
 
 /**
  * "Há uma situação a resolver antes da gala." → Resolver:
@@ -164,12 +163,6 @@ function SuperScreen({ session, onClose }: { session: SuperSession; onClose: () 
   }, [])
 
   const cats = useMemo(() => ov?.categories ?? [], [ov])
-  /** categorias que esta pessoa ganha neste momento (exceto as indicadas) */
-  const winsOf = useCallback(
-    (candidateId: string, except: string[] = []) =>
-      cats.filter((c) => !except.includes(c.category_id) && c.finalists.some((f) => f.is_winner && f.candidate_id === candidateId)).map((c) => c.name),
-    [cats],
-  )
   /** Guarda as escolhas pela ordem; se aparecer uma situação nova, ela fica logo à vista. */
   const apply = async (picks: Array<[string, string]>) => {
     setBusy(true)
@@ -193,14 +186,14 @@ function SuperScreen({ session, onClose }: { session: SuperSession; onClose: () 
     const issues = ov?.issues ?? []
     const ties = [...new Set(issues.filter((i) => i.kind === 'tie').map((i) => i.category_id))]
     const multi = new Map<string, string[]>()
-    for (const i of issues.filter((x) => x.kind === 'multi' && x.candidate_id)) multi.set(i.candidate_id!, [...(multi.get(i.candidate_id!) ?? []), i.category_id])
+    for (const i of issues.filter((x) => x.kind === 'multi' && x.token)) multi.set(i.token!, [...(multi.get(i.token!) ?? []), i.category_id])
     return { ties, multi: [...multi.entries()] }
   }, [ov])
   const total = groups.ties.length + groups.multi.length
 
   return (
     <div className="fixed inset-0 z-50 overflow-y-auto bg-gala-950" role="dialog" aria-modal="true" aria-label="Super Admin">
-      <div className="mx-auto max-w-3xl px-4 pb-16 pt-6 sm:px-6">
+      <div className="mx-auto max-w-6xl px-4 pb-16 pt-6 sm:px-6">
         <div className="flex items-start justify-between gap-4">
           <div>
             <div className="eyebrow flex items-center gap-2">
@@ -231,35 +224,26 @@ function SuperScreen({ session, onClose }: { session: SuperSession; onClose: () 
               </div>
             )}
 
-            {groups.ties.map((catId) => {
-              const c = cats.find((x) => x.category_id === catId)
-              if (!c) return null
-              const max = c.finalists[0]?.votes ?? 0
-              return (
-                <IssueCard key={`t-${catId}`} title={`Empate no 1º lugar: ${c.name}`}>
-                  <p className="text-sm text-gold-100/70">Escolha quem ganha esta categoria.</p>
-                  <Picker
-                    key={`t-${catId}-${c.finalists.map((f) => f.is_winner).join()}`}
-                    category={c}
-                    options={c.finalists.filter((f) => f.votes === max)}
-                    initial={null}
-                    winsElsewhere={(id) => winsOf(id, [c.category_id])}
-                    confirmLabel="Confirmar vencedor"
-                    onConfirm={(id) => apply([[c.category_id, id]])}
-                  />
-                </IssueCard>
-              )
-            })}
-
-            {groups.multi.map(([personId, catIds]) => (
-              <MultiCard
-                key={`m-${personId}-${catIds.join()}`}
-                personId={personId}
-                cats={catIds.map((id) => cats.find((c) => c.category_id === id)).filter((c): c is Cat => Boolean(c))}
-                winsOf={winsOf}
-                onApply={apply}
-              />
-            ))}
+            {total > 0 &&
+              (() => {
+                const catName = (id: string) => cats.find((c) => c.category_id === id)?.name ?? '?'
+                const personName = (id: string) => cats.flatMap((c) => c.finalists).find((f) => f.token === id)?.name ?? '?'
+                const sections: Section[] = [
+                  ...groups.ties.map((id) => ({
+                    key: `t-${id}`,
+                    title: `Empate no 1º lugar: ${catName(id)}`,
+                    intro: 'Escolha quem ganha esta categoria.',
+                    startCats: [id],
+                  })),
+                  ...groups.multi.map(([pid, ids]) => ({
+                    key: `m-${pid}`,
+                    title: `${personName(pid)} está em 1º lugar em ${ids.length} categorias`,
+                    intro: 'Só pode ganhar uma. Escolha quem ganha cada categoria.',
+                    startCats: ids,
+                  })),
+                ]
+                return <ResolveBoard key={sections.map((x) => x.key).join()} sections={sections} cats={cats} onApply={apply} />
+              })()}
           </div>
         )}
       </div>
@@ -267,124 +251,197 @@ function SuperScreen({ session, onClose }: { session: SuperSession; onClose: () 
   )
 }
 
-/** A mesma pessoa em 1º lugar em várias categorias: escolhe-se onde fica; nas outras sobe o seguinte. */
-function MultiCard({
-  personId,
-  cats: list,
-  winsOf,
-  onApply,
-}: {
-  personId: string
-  cats: Cat[]
-  winsOf: (id: string, except?: string[]) => string[]
-  onApply: (picks: Array<[string, string]>) => Promise<void>
-}) {
+interface Section {
+  key: string
+  title: string
+  intro: string
+  startCats: string[]
+}
+
+/**
+ * Todas as situações num só ecrã, cada uma no seu cartão (empate; pessoa em 1º em várias
+ * categorias). Cada cartão tem um bloco por categoria, com a classificação completa, e em
+ * cada bloco escolhe-se quem ganha. Se a pessoa escolhida já ganha outra categoria, essa
+ * categoria entra logo no cartão onde foi feita a escolha. A verificação olha para TODAS
+ * as escolhas ao mesmo tempo: blocos verdes quando é possível, vermelhos quando alguém fica
+ * a ganhar duas vezes (mesmo em cartões diferentes). Um único Confirmar, no fim.
+ */
+function ResolveBoard({ sections, cats, onApply }: { sections: Section[]; cats: Cat[]; onApply: (picks: Array<[string, string]>) => Promise<void> }) {
   const ask = useConfirm()
-  const name = list[0]?.finalists.find((f) => f.candidate_id === personId)?.name ?? '?'
-  const [keep, setKeep] = useState<string | null>(null)
-  const others = list.filter((c) => c.category_id !== keep)
-  const [up, setUp] = useState<Record<string, string | null>>({})
-  // ao escolher onde fica, nas outras sobe o seguinte mais votado que ainda não ganha
-  // nenhuma categoria (2º lugar, se não, 3º, e por aí fora)
-  useEffect(() => {
-    if (!keep) return
-    const next: Record<string, string | null> = {}
-    for (const c of list)
-      if (c.category_id !== keep)
-        next[c.category_id] = bestFree(
-          c.finalists.filter((f) => f.candidate_id !== personId),
-          (f) => winsOf(f.candidate_id, [c.category_id]).length > 0,
-        )
-    setUp(next)
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [keep])
-  const ready = Boolean(keep) && others.every((c) => up[c.category_id])
+  const byId = (id: string) => cats.find((c) => c.category_id === id)
+  const currentWinner = (c: Cat | undefined) => c?.finalists.find((f) => f.is_winner)?.token ?? null
+  const nameOf = (id: string) => cats.flatMap((c) => c.finalists).find((f) => f.token === id)?.name ?? '?'
+  // escolhas feitas à mão; sem escolha, cada bloco começa com quem está à frente agora
+  const [sel, setSel] = useState<Record<string, string>>({})
+  const pick = (catId: string) => sel[catId] ?? currentWinner(byId(catId))
+
+  // blocos de cada cartão: as categorias da situação e, a seguir, as de quem foi escolhido
+  // e já ganha outra (cada categoria aparece num só cartão)
+  const taken = new Set(sections.flatMap((x) => x.startCats))
+  const layout = sections.map((sec) => {
+    const ids = [...sec.startCats]
+    for (let i = 0; i < ids.length; i++) {
+      const chosen = pick(ids[i])
+      if (!chosen) continue
+      for (const c of cats)
+        if (!taken.has(c.category_id) && currentWinner(c) === chosen) {
+          taken.add(c.category_id)
+          ids.push(c.category_id)
+        }
+    }
+    return { sec, blocks: ids.map(byId).filter((c): c is Cat => Boolean(c)) }
+  })
+  const allBlocks = layout.flatMap((l) => l.blocks)
+
+  // quem está escolhido em mais do que um bloco (em qualquer cartão)
+  const count = new Map<string, string[]>()
+  for (const c of allBlocks) {
+    const chosen = pick(c.category_id)
+    if (chosen) count.set(chosen, [...(count.get(chosen) ?? []), c.name])
+  }
+  const status = (c: Cat): 'ok' | 'conflict' | 'pending' => {
+    const chosen = pick(c.category_id)
+    if (!chosen) return 'pending'
+    return (count.get(chosen)?.length ?? 0) > 1 ? 'conflict' : 'ok'
+  }
+  const clashes = [...count.entries()].filter(([, list]) => list.length > 1)
+  const allOk = allBlocks.every((c) => status(c) === 'ok')
+  const pending = allBlocks.filter((c) => status(c) === 'pending')
 
   const confirm = async () => {
-    if (!keep || !ready) return
-    const keepName = list.find((c) => c.category_id === keep)?.name
+    if (!allOk) return
     const ok = await ask({
       title: 'Confirmar?',
       message: (
         <div className="space-y-1">
-          <p>
-            {name} fica com <strong className="text-gold-100">{keepName}</strong>.
-          </p>
-          {others.map((c) => (
-            <p key={c.category_id}>
-              Em {c.name} sobe {c.finalists.find((f) => f.candidate_id === up[c.category_id])?.name}.
-            </p>
-          ))}
+          {allBlocks.map((c) => {
+            const f = c.finalists.find((x) => x.token === pick(c.category_id))
+            return (
+              <p key={c.category_id}>
+                {c.name}: ganha <strong className="text-gold-100">{f?.name}</strong> ({plural(f?.votes ?? 0, 'voto', 'votos')}).
+              </p>
+            )
+          })}
         </div>
       ),
       confirmText: 'Confirmar',
     })
     if (!ok) return
-    await onApply([[keep, personId], ...others.map((c) => [c.category_id, up[c.category_id]!] as [string, string])])
+    await onApply(allBlocks.map((c) => [c.category_id, pick(c.category_id)!] as [string, string]))
   }
 
   return (
-    <IssueCard title={`${name} está em 1º lugar em ${list.length} categorias`}>
-      <p className="text-sm text-gold-100/70">Em que categoria fica {name}?</p>
-      <div className="mt-3 grid gap-2 sm:grid-cols-2">
-        {list.map((c) => {
-          const v = c.finalists.find((f) => f.candidate_id === personId)?.votes ?? 0
-          const on = keep === c.category_id
-          return (
-            <button
-              key={c.category_id}
-              onClick={() => setKeep(c.category_id)}
-              className={cn(
-                'rounded-xl border px-3 py-2.5 text-left text-sm transition',
-                on ? 'border-gold-400/60 bg-gold-400/15 text-gold-50' : 'border-white/10 text-gold-50/75 hover:border-gold-400/30',
-              )}
-            >
-              <span className="flex items-center gap-2">
-                {on && <Crown className="h-4 w-4 shrink-0 text-gold-300" />}
-                <span className="flex-1">{c.name}</span>
-                <span className="text-xs tabular-nums text-gold-100/50">{plural(v, 'voto', 'votos')}</span>
-              </span>
-            </button>
-          )
-        })}
+    <>
+      {layout.map(({ sec, blocks }) => {
+        const secClashes = clashes.filter(([, list]) => blocks.some((b) => list.includes(b.name)))
+        return (
+          <IssueCard key={sec.key} title={sec.title}>
+            <p className="text-sm text-gold-100/70">{sec.intro}</p>
+            <div className="mt-4 grid gap-3 md:grid-cols-2 xl:grid-cols-3">
+              {blocks.map((c) => (
+                <CategoryBlock
+                  key={c.category_id}
+                  cat={c}
+                  state={status(c)}
+                  chosen={pick(c.category_id)}
+                  onChoose={(id) => setSel((x) => ({ ...x, [c.category_id]: id }))}
+                />
+              ))}
+            </div>
+            {secClashes.length > 0 && (
+              <div className="mt-3 space-y-1">
+                {secClashes.map(([id, list]) => (
+                  <p key={id} className="flex items-start gap-2 text-xs text-red-100">
+                    <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-cvp-400" />
+                    {nameOf(id)} fica a ganhar {list.join(' e ')}. Só pode ganhar uma.
+                  </p>
+                ))}
+              </div>
+            )}
+          </IssueCard>
+        )
+      })}
+
+      {/* um único Confirmar para tudo */}
+      <div className="flex flex-col items-end gap-2 pt-2">
+        {!allOk && (
+          <p className="text-right text-xs text-gold-100/60">
+            {clashes.length > 0
+              ? 'Há pessoas a ganhar mais do que uma categoria (a vermelho).'
+              : pending.length > 0
+                ? `Falta escolher quem ganha: ${pending.map((c) => c.name).join(', ')}.`
+                : ''}
+          </p>
+        )}
+        <button onClick={confirm} disabled={!allOk} className="btn-gold">
+          <Crown className="h-4 w-4" /> Confirmar tudo
+        </button>
       </div>
-
-      {keep &&
-        others.map((c) => (
-          <div key={c.category_id} className="mt-4 rounded-xl border border-white/10 p-3">
-            <p className="text-sm text-gold-100/80">
-              Em <strong className="text-gold-50">{c.name}</strong>, quem sobe?
-            </p>
-            <Choices
-              name={`up-${personId}-${c.category_id}`}
-              options={c.finalists.filter((f) => f.candidate_id !== personId)}
-              value={up[c.category_id] ?? null}
-              onChange={(id) => setUp((u) => ({ ...u, [c.category_id]: id }))}
-              winsElsewhere={(id) => winsOf(id, [c.category_id])}
-            />
-          </div>
-        ))}
-
-      {keep && (
-        <div className="mt-4 flex justify-end">
-          <button onClick={confirm} disabled={!ready} className="btn-gold btn-sm">
-            <Crown className="h-4 w-4" /> Confirmar
-          </button>
-        </div>
-      )}
-    </IssueCard>
+    </>
   )
 }
 
-/**
- * Quem sobe: o mais votado que ainda não ganha nada (desce do 2º para o 3º lugar e por aí
- * fora). Se estiver empatado com o seguinte livre, fica por escolher.
- */
-function bestFree(list: Fin[], taken: (f: Fin) => boolean): string | null {
-  const free = [...list].filter((f) => !taken(f)).sort((a, b) => b.votes - a.votes)
-  if (!free.length) return null
-  if (free.length > 1 && free[0].votes === free[1].votes) return null
-  return free[0].candidate_id
+/** Uma categoria: a classificação completa, com a escolha de quem ganha. */
+function CategoryBlock({
+  cat: c,
+  state: st,
+  chosen,
+  onChoose,
+}: {
+  cat: Cat
+  state: 'ok' | 'conflict' | 'pending'
+  chosen: string | null
+  onChoose: (candidateId: string) => void
+}) {
+  const sorted = [...c.finalists].sort((a, b) => b.votes - a.votes)
+  return (
+    <div
+      data-block={st}
+      className={cn(
+        'rounded-xl border p-3 transition',
+        st === 'ok' && 'border-emerald-400/60 bg-emerald-500/10',
+        st === 'conflict' && 'border-cvp-500/70 bg-cvp-500/15',
+        st === 'pending' && 'border-white/15 bg-white/[.02]',
+      )}
+    >
+      <div className="mb-2 flex items-center justify-between gap-2">
+        <span className="text-sm font-semibold text-gold-50">{c.name}</span>
+        <span
+          className={cn(
+            'shrink-0 rounded-full px-2 py-0.5 text-[10px] font-semibold uppercase tracking-[0.12em]',
+            st === 'ok' && 'bg-emerald-500/20 text-emerald-200',
+            st === 'conflict' && 'bg-cvp-500/25 text-red-100',
+            st === 'pending' && 'bg-white/10 text-gold-100/60',
+          )}
+        >
+          {st === 'ok' ? 'Possível' : st === 'conflict' ? 'Em conflito' : 'Por escolher'}
+        </span>
+      </div>
+      <ul className="space-y-1" role="radiogroup" aria-label={c.name}>
+        {sorted.map((f) => {
+          const on = chosen === f.token
+          // empatados ficam com o mesmo lugar
+          const place = 1 + sorted.filter((x) => x.votes > f.votes).length
+          return (
+            <li key={f.token}>
+              <label
+                className={cn(
+                  'flex cursor-pointer items-center gap-2 rounded-lg border px-2.5 py-1.5 text-sm transition',
+                  on ? 'border-gold-400/50 bg-gold-400/10 text-gold-50' : 'border-white/10 text-gold-50/70 hover:border-gold-400/25',
+                )}
+              >
+                <input type="radio" name={`bloco-${c.category_id}`} checked={on} onChange={() => onChoose(f.token)} className="h-4 w-4 accent-[#e3b53a]" />
+                <span className="w-6 shrink-0 text-xs tabular-nums text-gold-100/50">{place}º</span>
+                <span className="min-w-0 flex-1 leading-snug">{f.name}</span>
+                <span className="shrink-0 whitespace-nowrap text-xs tabular-nums text-gold-100/50">{plural(f.votes, 'voto', 'votos')}</span>
+                {on && <Crown className="h-4 w-4 shrink-0 text-gold-300" />}
+              </label>
+            </li>
+          )
+        })}
+      </ul>
+    </div>
+  )
 }
 
 function IssueCard({ title, children }: { title: string; children: React.ReactNode }) {
@@ -395,88 +452,5 @@ function IssueCard({ title, children }: { title: string; children: React.ReactNo
       </div>
       {children}
     </div>
-  )
-}
-
-/** Lista de escolha com os votos; avisa logo se a pessoa escolhida já ganha outra categoria. */
-function Choices({
-  name,
-  options,
-  value,
-  onChange,
-  winsElsewhere,
-}: {
-  name: string
-  options: Fin[]
-  value: string | null
-  onChange: (id: string) => void
-  winsElsewhere: (id: string) => string[]
-}) {
-  const sorted = [...options].sort((a, b) => b.votes - a.votes)
-  const chosen = sorted.find((f) => f.candidate_id === value)
-  const clash = chosen ? winsElsewhere(chosen.candidate_id) : []
-  return (
-    <>
-      <ul className="mt-2 space-y-1.5" role="radiogroup">
-        {sorted.map((f) => {
-          const on = value === f.candidate_id
-          return (
-            <li key={f.candidate_id}>
-              <label
-                className={cn(
-                  'flex cursor-pointer items-center gap-3 rounded-lg border px-3 py-2 text-sm transition',
-                  on ? 'border-gold-400/50 bg-gold-400/10 text-gold-50' : 'border-white/10 text-gold-50/70 hover:border-gold-400/25',
-                )}
-              >
-                <input type="radio" name={name} checked={on} onChange={() => onChange(f.candidate_id)} className="h-4 w-4 accent-[#e3b53a]" />
-                <span className="flex-1">{f.name}</span>
-                <span className="text-xs tabular-nums text-gold-100/50">{plural(f.votes, 'voto', 'votos')}</span>
-                {on && <Crown className="h-4 w-4 text-gold-300" />}
-              </label>
-            </li>
-          )
-        })}
-      </ul>
-      {clash.length > 0 && (
-        <p className="mt-2 flex items-start gap-2 rounded-lg border border-cvp-500/50 bg-cvp-500/15 p-2 text-xs text-red-50">
-          <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-cvp-400" />
-          Atenção: {chosen!.name} já ganha {clash.join(' e ')}.
-        </p>
-      )}
-    </>
-  )
-}
-
-function Picker({
-  category,
-  options,
-  initial,
-  winsElsewhere,
-  confirmLabel,
-  onConfirm,
-}: {
-  category: Cat
-  options: Fin[]
-  initial: string | null
-  winsElsewhere: (id: string) => string[]
-  confirmLabel: string
-  onConfirm: (id: string) => void
-}) {
-  const [value, setValue] = useState<string | null>(initial)
-  return (
-    <>
-      <Choices
-        name={`pick-${category.category_id}`}
-        options={options}
-        value={value}
-        onChange={setValue}
-        winsElsewhere={winsElsewhere}
-      />
-      <div className="mt-3 flex justify-end">
-        <button onClick={() => value && onConfirm(value)} disabled={!value} className="btn-gold btn-sm">
-          <Crown className="h-4 w-4" /> {confirmLabel}
-        </button>
-      </div>
-    </>
   )
 }

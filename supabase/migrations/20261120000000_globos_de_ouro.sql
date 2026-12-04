@@ -136,6 +136,11 @@ security definer
 set search_path = public
 as $$
 begin
+  -- depois de publicados, só o Super Admin pode voltar a ocultar os resultados
+  if coalesce(old.results_published, false) and not new.results_published
+     and auth.uid() is not null and not public.is_superadmin() then
+    raise exception 'Só o Super Admin tem permissão para ocultar os resultados.' using errcode = 'P0001';
+  end if;
   if new.results_published and not coalesce(old.results_published, false) then
     if new.gala_at is null
        or (now() at time zone 'Europe/Lisbon')::date < (new.gala_at at time zone 'Europe/Lisbon')::date then
@@ -155,6 +160,8 @@ begin
     -- registo: fotografia final de todas as categorias no momento da publicação
     insert into public.winner_audit (situacoes, escolha, classificacao)
     values ('{}', 'Resultados publicados', public.audit_snapshot());
+    -- os nomes de substituição do ecrã do Super Admin deixam de ser precisos
+    delete from public.resolver_aliases where true;
   end if;
   return new;
 end
@@ -182,6 +189,37 @@ create table if not exists public.candidates (
   created_at timestamptz not null default now()
 );
 create unique index if not exists candidates_name_normalized_key on public.candidates (public.normalize_name(name));
+
+-- Depois de os resultados serem publicados, os candidatos ficam fechados (por exemplo, para
+-- ninguém mudar o nome de um vencedor). A manutenção direta na base de dados continua possível.
+create or replace function public.guard_published_candidates()
+returns trigger
+language plpgsql
+security definer
+set search_path = public
+as $$
+begin
+  if auth.uid() is not null and (select results_published from public.event_settings where id) then
+    raise exception 'Os resultados já foram publicados: os candidatos já não podem ser alterados.' using errcode = 'P0001';
+  end if;
+  return coalesce(new, old);
+end
+$$;
+drop trigger if exists guard_published_candidates on public.candidates;
+create trigger guard_published_candidates
+  before insert or update or delete on public.candidates
+  for each row execute function public.guard_published_candidates();
+
+-- Proteção de identidade no ecrã do Super Admin: cada finalista tem um nome de substituição
+-- (primeiro nome e apelido, sem nada em comum com os nomes verdadeiros) e uma referência
+-- opaca. A correspondência só existe aqui; o site não lhe tem acesso.
+create table if not exists public.resolver_aliases (
+  candidate_id uuid primary key references public.candidates (id) on delete cascade,
+  token        text not null unique,
+  first_name   text not null unique,
+  last_name    text not null unique,
+  created_at   timestamptz not null default now()
+);
 
 -- Números de membro autorizados. Nunca colocar estes números no repositório.
 create table if not exists public.members (
@@ -305,6 +343,7 @@ alter table public.access_attempts    enable row level security;
 alter table public.category_eligible  enable row level security;
 alter table public.superadmins        enable row level security;
 alter table public.winner_audit       enable row level security;
+alter table public.resolver_aliases   enable row level security;
 
 drop policy if exists admins_self_read on public.admins;
 create policy admins_self_read on public.admins for select to authenticated using (user_id = auth.uid());
@@ -355,8 +394,8 @@ begin
   select * into s from public.event_settings where id;
 
   if tg_op = 'DELETE' then
-    if old.kind = 'secret' and s.results_published then
-      raise exception 'Os resultados já foram publicados: os prémios secretos já não podem ser alterados.' using errcode = 'P0001';
+    if s.results_published then
+      raise exception 'Os resultados já foram publicados: as categorias já não podem ser alteradas.' using errcode = 'P0001';
     end if;
     return old;
   end if;
@@ -372,8 +411,8 @@ begin
     if new.kind = 'phase2' and s.finalists_confirmed then
       raise exception 'Os finalistas já foram aprovados: já não é possível criar categorias "Apenas 2ª fase".' using errcode = 'P0001';
     end if;
-    if new.kind = 'secret' and s.results_published then
-      raise exception 'Os resultados já foram publicados: já não é possível criar prémios secretos.' using errcode = 'P0001';
+    if s.results_published then
+      raise exception 'Os resultados já foram publicados: já não é possível criar categorias.' using errcode = 'P0001';
     end if;
     return new;
   end if;
@@ -382,10 +421,10 @@ begin
   if new.kind is distinct from old.kind and now() >= s.phase1_opens_at then
     raise exception 'O tipo da categoria só pode ser mudado antes de a 1ª fase abrir.' using errcode = 'P0001';
   end if;
-  if (old.kind = 'secret' or new.kind = 'secret') and s.results_published
+  if s.results_published
      and (new.name, new.description, new.icon, new.active, new.secret_winner, new.kind)
          is distinct from (old.name, old.description, old.icon, old.active, old.secret_winner, old.kind) then
-    raise exception 'Os resultados já foram publicados: os prémios secretos já não podem ser alterados.' using errcode = 'P0001';
+    raise exception 'Os resultados já foram publicados: as categorias já não podem ser alteradas.' using errcode = 'P0001';
   end if;
   -- depois da aprovação dos finalistas, uma categoria com votação só pode voltar a ser
   -- ativada se tiver finalistas (sem eles, ninguém conseguiria concluir o voto na 2ª fase)
@@ -718,17 +757,17 @@ begin
     'categories', coalesce((
       select jsonb_agg(jsonb_build_object(
         'category_id', k.id, 'name', k.name, 'icon', k.icon, 'description', k.description, 'kind', k.kind,
-        -- Os números de votos não são publicados: apenas a ordem e o vencedor.
+        -- Só os vencedores: nem números de votos, nem a ordem dos outros finalistas.
         'finalists', case when k.kind = 'secret'
           -- prémio secreto: só o vencedor escrito à mão
           then case when k.secret_winner is null then '[]'::jsonb
                     else jsonb_build_array(jsonb_build_object('candidate_id', k.id, 'name', k.secret_winner, 'winner', true)) end
           else (
-          select coalesce(jsonb_agg(jsonb_build_object('candidate_id', w.candidate_id, 'name', c.name, 'winner', w.is_winner)
-                        order by w.votes desc, c.name), '[]'::jsonb)
+          select coalesce(jsonb_agg(jsonb_build_object('candidate_id', w.candidate_id, 'name', c.name, 'winner', true)
+                        order by c.name), '[]'::jsonb)
             from public.category_winners() w
             join public.candidates c on c.id = w.candidate_id
-           where w.category_id = k.id) end
+           where w.category_id = k.id and w.is_winner) end
       ) order by public.category_group(k.kind), k.sort_order, k.name)
       from public.categories k where k.active), '[]'::jsonb)
   );
@@ -942,13 +981,78 @@ begin
 end
 $$;
 
--- Ecrã da pessoa de fora: categorias votadas com os finalistas e os votos, as situações
--- por resolver e os prémios secretos. Só com a conta SuperAdmin, só depois do fecho
--- da 2ª fase e antes da publicação.
+-- Nomes de substituição para TODOS os finalistas (de uma só vez), para o ecrã do Super Admin.
+-- Regras: nenhuma palavra de um nome de substituição existe nos nomes verdadeiros (sem acentos
+-- nem maiúsculas); nenhum primeiro nome e nenhum apelido se repete. Cada vez que é chamada,
+-- volta a verificar e troca só os que deixaram de cumprir (por exemplo, um candidato novo).
+create or replace function public.resolver_ensure_aliases()
+returns void
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_cand  uuid;
+  v_first text;
+  v_last  text;
+  v_n     integer;
+  v_firsts text[] := array['Afonso', 'Alice', 'Amélia', 'Aurora', 'Benedita', 'Bernardo', 'Brás', 'Caetano', 'Camila', 'Carminho', 'Cecília', 'Clara', 'Clotilde', 'Constança', 'Dinis', 'Duarte', 'Elisa', 'Emília', 'Estela', 'Eva', 'Fausto', 'Flávia', 'Florbela', 'Francisca', 'Gaspar', 'Gil', 'Graça', 'Guilherme', 'Helena', 'Henrique', 'Hugo', 'Ilda', 'Irene', 'Íris', 'Isaura', 'Jacinto', 'Jaime', 'Joaquim', 'Judite', 'Júlio', 'Laura', 'Leandro', 'Leonor', 'Lídia', 'Lourenço', 'Lúcio', 'Luísa', 'Madalena', 'Mafalda', 'Manuela', 'Matias', 'Matilde', 'Mauro', 'Natália', 'Noémia', 'Norberto', 'Octávio', 'Olga', 'Olívia', 'Óscar', 'Otília', 'Pilar', 'Quitéria', 'Raquel', 'Raul', 'Rebeca', 'Romeu', 'Rosário', 'Salvador', 'Samuel', 'Sebastião', 'Silvana', 'Simão', 'Telmo', 'Teodoro', 'Tomé', 'Úrsula', 'Valentim', 'Valéria', 'Vera', 'Vicente', 'Violeta', 'Virgílio', 'Xavier', 'Yara', 'Zélia', 'Zita', 'Abel', 'Adelaide', 'Aires', 'Amadeu', 'Anselmo', 'Aurélio', 'Celeste', 'Crispim', 'Delfina', 'Elvira', 'Ernesto', 'Fabrício', 'Gervásio', 'Glória', 'Herculano', 'Hortense', 'Inácio', 'Leonel', 'Lucinda', 'Marcelo', 'Noel', 'Orlando', 'Palmira', 'Ricardina', 'Severino', 'Tarcísio', 'Ulisses', 'Vitorino', 'Zacarias'];
+  v_lasts text[] := array['Albuquerque', 'Almada', 'Amaral', 'Arruda', 'Bacelar', 'Barreto', 'Bettencourt', 'Bivar', 'Brandão', 'Cabral', 'Caldeira', 'Calado', 'Câmara', 'Carmona', 'Castelo', 'Cerqueira', 'Cortês', 'Damasceno', 'Dantas', 'Drummond', 'Espinosa', 'Falcão', 'Fragoso', 'Frazão', 'Galvão', 'Garrido', 'Gouveia', 'Guedes', 'Jardim', 'Lacerda', 'Leitão', 'Loureiro', 'Macedo', 'Magalhães', 'Malheiro', 'Matoso', 'Medeiros', 'Menezes', 'Moniz', 'Nóbrega', 'Novais', 'Pacheco', 'Paiva', 'Palhares', 'Pimentel', 'Portela', 'Quaresma', 'Queirós', 'Rebelo', 'Resende', 'Sampaio', 'Saraiva', 'Seixas', 'Sequeira', 'Simas', 'Sottomayor', 'Valadares', 'Valente', 'Veloso', 'Viana', 'Vilaça', 'Zuzarte', 'Abrantes', 'Antas', 'Aragão', 'Arnaut', 'Baião', 'Belchior', 'Bulhões', 'Cardim', 'Couceiro', 'Faustino', 'Feijó', 'Gamboa', 'Godinho', 'Henriques', 'Lemos', 'Lobato', 'Mascarenhas', 'Meireles', 'Mesquita', 'Noronha', 'Pestana', 'Prates', 'Quintela', 'Rosado', 'Salgueiro', 'Serpa', 'Tamagnini', 'Tojal', 'Trindade', 'Varela', 'Vidal'];
+begin
+  delete from public.resolver_aliases a
+   where exists (select 1 from public.candidates c, unnest(string_to_array(public.normalize_name(c.name), ' ')) as w(word)
+                  where w.word in (public.normalize_name(a.first_name), public.normalize_name(a.last_name)));
+  for v_cand in
+    select distinct f.candidate_id from public.finalists f
+     where not exists (select 1 from public.resolver_aliases a where a.candidate_id = f.candidate_id)
+  loop
+    select x.n into v_first from unnest(v_firsts) as x(n)
+     where public.normalize_name(x.n) not in (select w.word from public.candidates c, unnest(string_to_array(public.normalize_name(c.name), ' ')) as w(word))
+       and public.normalize_name(x.n) not in (select public.normalize_name(a.first_name) from public.resolver_aliases a)
+     order by random() limit 1;
+    select x.n into v_last from unnest(v_lasts) as x(n)
+     where public.normalize_name(x.n) not in (select w.word from public.candidates c, unnest(string_to_array(public.normalize_name(c.name), ' ')) as w(word))
+       and public.normalize_name(x.n) not in (select public.normalize_name(a.last_name) from public.resolver_aliases a)
+     order by random() limit 1;
+    if v_first is null or v_last is null then
+      select count(*) + 1 into v_n from public.resolver_aliases;
+      v_first := coalesce(v_first, 'Pessoa ' || v_n);
+      v_last := coalesce(v_last, 'N' || v_n);
+    end if;
+    insert into public.resolver_aliases (candidate_id, token, first_name, last_name)
+    values (v_cand, replace(gen_random_uuid()::text, '-', ''), v_first, v_last);
+  end loop;
+end
+$$;
+
+-- Categorias que o Super Admin pode ver: as que têm uma situação a resolver e, a seguir, as
+-- que podem entrar por causa de uma escolha (onde ganha alguém que é finalista nas anteriores).
+create or replace function public.resolver_reach()
+returns table (category_id uuid)
+language sql
+stable
+security definer
+set search_path = public
+as $$
+  with recursive w as (select * from public.category_winners()),
+  reach(cat) as (
+    select distinct i.category_id from public.winner_issues() i
+    union
+    select w2.category_id
+      from reach r
+      join w w1 on w1.category_id = r.cat
+      join w w2 on w2.candidate_id = w1.candidate_id and w2.is_winner
+  )
+  select r.cat from reach r
+$$;
+
+-- Ecrã do Super Admin: só as categorias com situação a resolver e as que podem entrar por
+-- causa de uma escolha, com os votos verdadeiros mas SEM nomes verdadeiros: cada pessoa
+-- aparece com o seu nome de substituição e uma referência opaca. Só depois do fecho da 2ª
+-- fase e antes da publicação.
 create or replace function public.superadmin_overview()
 returns jsonb
 language plpgsql
-stable
 security definer
 set search_path = public
 as $$
@@ -963,31 +1067,34 @@ begin
   if not public.phase2_closed() then
     return jsonb_build_object('ok', false, 'error', 'A 2ª fase ainda não terminou.');
   end if;
+  perform public.resolver_ensure_aliases();
   return jsonb_build_object(
     'ok', true,
     'categories', coalesce((
       select jsonb_agg(jsonb_build_object(
                'category_id', k.id, 'name', k.name, 'kind', k.kind,
                'decided', exists (select 1 from public.finalists f where f.category_id = k.id and f.declared_winner),
-               'finalists', (select coalesce(jsonb_agg(jsonb_build_object('candidate_id', w.candidate_id, 'name', c.name, 'votes', w.votes, 'is_winner', w.is_winner)
-                                                       order by w.votes desc, c.name), '[]'::jsonb)
+               'finalists', (select coalesce(jsonb_agg(jsonb_build_object('token', a.token, 'name', a.first_name || ' ' || a.last_name,
+                                                                          'votes', w.votes, 'is_winner', w.is_winner)
+                                                       order by w.votes desc, a.first_name), '[]'::jsonb)
                                from public.category_winners() w
-                               join public.candidates c on c.id = w.candidate_id
+                               join public.resolver_aliases a on a.candidate_id = w.candidate_id
                               where w.category_id = k.id))
              order by public.category_group(k.kind), k.sort_order)
         from public.categories k
-       where k.active and k.kind in ('all', 'phase2')), '[]'::jsonb),
-    'issues', coalesce((select jsonb_agg(jsonb_build_object('kind', i.kind, 'category_id', i.category_id, 'candidate_id', i.candidate_id))
-                          from public.winner_issues() i), '[]'::jsonb),
-    'secrets', coalesce((select jsonb_agg(jsonb_build_object('category_id', k.id, 'name', k.name, 'winner', k.secret_winner) order by k.sort_order)
-                           from public.categories k where k.active and k.kind = 'secret'), '[]'::jsonb)
+       where k.id in (select r.category_id from public.resolver_reach() r)), '[]'::jsonb),
+    'issues', coalesce((select jsonb_agg(jsonb_build_object('kind', i.kind, 'category_id', i.category_id, 'token', a.token))
+                          from public.winner_issues() i
+                          left join public.resolver_aliases a on a.candidate_id = i.candidate_id), '[]'::jsonb)
   );
 end
 $$;
 
--- A pessoa de fora escolhe o vencedor de uma categoria (qualquer finalista dela), ou
--- volta ao mais votado (p_candidate nulo). Devolve o ecrã atualizado.
-create or replace function public.superadmin_set_winner(p_category uuid, p_candidate uuid)
+-- O Super Admin escolhe o vencedor de uma categoria pela referência opaca da pessoa (ou volta
+-- ao mais votado, p_candidate nulo). Só nas categorias que ele pode ver, ou para confirmar
+-- quem já está à frente. O registo guarda sempre os nomes verdadeiros.
+drop function if exists public.superadmin_set_winner(uuid, uuid);
+create or replace function public.superadmin_set_winner(p_category uuid, p_candidate text)
 returns jsonb
 language plpgsql
 security definer
@@ -995,6 +1102,7 @@ set search_path = public
 as $$
 declare
   v_situacoes text[];
+  v_cand uuid;
 begin
   perform public.assert_superadmin();
   if (select results_published from public.event_settings where id) then
@@ -1006,15 +1114,23 @@ begin
   if not exists (select 1 from public.categories where id = p_category and active and kind in ('all', 'phase2')) then
     return jsonb_build_object('ok', false, 'error', 'Categoria inválida.');
   end if;
-  -- registo (auditoria): as situações deste momento e a escolha feita
-  v_situacoes := public.issues_text();
-  if p_candidate is null then
-    update public.finalists set declared_winner = false where category_id = p_category and declared_winner;
-  else
-    if not exists (select 1 from public.finalists where category_id = p_category and candidate_id = p_candidate) then
+  if p_candidate is not null then
+    select a.candidate_id into v_cand from public.resolver_aliases a where a.token = p_candidate;
+    if v_cand is null or not exists (select 1 from public.finalists where category_id = p_category and candidate_id = v_cand) then
       return jsonb_build_object('ok', false, 'error', 'Esta pessoa não é finalista nesta categoria.');
     end if;
-    update public.finalists set declared_winner = (candidate_id = p_candidate) where category_id = p_category;
+  end if;
+  if not exists (select 1 from public.resolver_reach() r where r.category_id = p_category)
+     and not exists (select 1 from public.finalists f where f.category_id = p_category and f.declared_winner)
+     and not exists (select 1 from public.category_winners() w where w.category_id = p_category and w.is_winner and w.candidate_id = v_cand) then
+    return jsonb_build_object('ok', false, 'error', 'Esta categoria não tem nenhuma situação a resolver.');
+  end if;
+  -- registo (auditoria): as situações deste momento e a escolha feita (com os nomes verdadeiros)
+  v_situacoes := public.issues_text();
+  if v_cand is null then
+    update public.finalists set declared_winner = false where category_id = p_category and declared_winner;
+  else
+    update public.finalists set declared_winner = (candidate_id = v_cand) where category_id = p_category;
   end if;
   insert into public.winner_audit (situacoes, escolha, classificacao)
   select v_situacoes,
@@ -1022,7 +1138,7 @@ begin
          coalesce((select 'escolhido ' || c.name || ' (' || coalesce(t.votes, 0) || case when coalesce(t.votes, 0) = 1 then ' voto)' else ' votos)' end
                      from public.candidates c
                      left join public.vote_tallies t on t.phase = 2 and t.category_id = p_category and t.candidate_id = c.id
-                    where c.id = p_candidate), 'volta ao mais votado'),
+                    where c.id = v_cand), 'volta ao mais votado'),
          public.audit_snapshot()
     from public.categories k where k.id = p_category;
   return public.superadmin_overview();
@@ -1369,6 +1485,9 @@ set search_path = public
 as $$
 begin
   perform public.assert_admin();
+  if (select results_published from public.event_settings where id) then
+    return jsonb_build_object('ok', false, 'error', 'Os resultados já foram publicados: os votos já não podem ser apagados.');
+  end if;
   if p_confirmation is distinct from 'APAGAR' then
     return jsonb_build_object('ok', false, 'error', 'Confirmação inválida.');
   end if;
@@ -1377,6 +1496,7 @@ begin
   delete from public.voting_sessions where phase = p_phase;
   if p_phase = 2 then
     update public.finalists set declared_winner = false where declared_winner;
+    delete from public.resolver_aliases where true;
   end if;
   return jsonb_build_object('ok', true);
 end
@@ -1464,7 +1584,7 @@ grant execute on function public.admin_gala_data()                    to authent
 grant execute on function public.admin_list_finalists()               to authenticated;
 grant execute on function public.is_superadmin()                      to authenticated;
 grant execute on function public.superadmin_overview()                to authenticated;
-grant execute on function public.superadmin_set_winner(uuid, uuid)    to authenticated;
+grant execute on function public.superadmin_set_winner(uuid, text)    to authenticated;
 grant execute on function public.superadmin_publish_results()         to authenticated;
 grant execute on function public.admin_list_members()                 to authenticated;
 grant execute on function public.admin_list_categories()              to authenticated;
@@ -1476,10 +1596,13 @@ revoke execute on function public.results_visible(integer) from public, anon, au
 revoke execute on function public.category_winners() from public, anon, authenticated;
 revoke execute on function public.guard_results_publication() from public, anon, authenticated;
 revoke execute on function public.guard_categories() from public, anon, authenticated;
+revoke execute on function public.guard_published_candidates() from public, anon, authenticated;
 revoke execute on function public.phase2_closed() from public, anon, authenticated;
 revoke execute on function public.winner_issues() from public, anon, authenticated;
 revoke execute on function public.issues_count() from public, anon, authenticated;
 revoke execute on function public.issues_text() from public, anon, authenticated;
+revoke execute on function public.resolver_ensure_aliases() from public, anon, authenticated;
+revoke execute on function public.resolver_reach() from public, anon, authenticated;
 revoke execute on function public.audit_snapshot() from public, anon, authenticated;
 revoke execute on function public.assert_superadmin() from public, anon, authenticated;
 

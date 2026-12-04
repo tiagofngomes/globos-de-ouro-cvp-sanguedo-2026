@@ -38,6 +38,7 @@ interface DemoState {
   tallies: Record<string, number> // `${phase}|${category}|${candidate}` → votos
   finalists: Record<string, string[]> // category → candidatos
   winners?: Record<string, string[]> // category → vencedor escolhido pela pessoa de fora (um só)
+  aliases?: Record<string, { token: string; first: string; last: string }> // candidato → nome de substituição (ecrã do Super Admin)
   sessions: Record<string, { member_id: string; phase: 1 | 2; expires: number }>
 }
 
@@ -238,13 +239,14 @@ function categoryWinners(catId: string) {
  * Como no servidor (winner_issues): empates por decidir e pessoas em 1º lugar em mais do que
  * uma categoria votada. Os prémios secretos (escritos à mão) não entram nesta verificação.
  */
-function winnerIssues(): WinnerIssue[] {
+type Issue = { kind: WinnerIssue['kind']; category_id: string; candidate_id: string | null }
+function winnerIssues(): Issue[] {
   const voted = votingCategories(2)
   const wins = voted.flatMap((c) => {
     const w = categoryWinners(c.id)
     return w.winners.map((id) => ({ category_id: c.id, candidate_id: id, decided: w.decided }))
   })
-  const out: WinnerIssue[] = []
+  const out: Issue[] = []
   for (const c of voted) {
     const w = categoryWinners(c.id)
     if (w.tied && !w.decided) out.push({ kind: 'tie', category_id: c.id, candidate_id: null })
@@ -289,27 +291,59 @@ function publishError(galaAt: string | null): string | null {
   if (!isGalaDayReached(galaAt, Date.now())) return 'Os resultados só podem ser publicados a partir do dia da gala.'
   return null
 }
+// Como no servidor (resolver_ensure_aliases): nomes de substituição para TODOS os finalistas, sem
+// nenhuma palavra dos nomes verdadeiros e sem primeiros nomes nem apelidos repetidos.
+const ALIAS_FIRSTS = ['Afonso', 'Alice', 'Amélia', 'Aurora', 'Benedita', 'Bernardo', 'Brás', 'Caetano', 'Camila', 'Carminho', 'Cecília', 'Clara', 'Clotilde', 'Constança', 'Dinis', 'Duarte', 'Elisa', 'Emília', 'Estela', 'Eva', 'Fausto', 'Flávia', 'Florbela', 'Francisca', 'Gaspar', 'Gil', 'Graça', 'Guilherme', 'Helena', 'Henrique', 'Hugo', 'Ilda', 'Irene', 'Íris', 'Isaura', 'Jacinto', 'Jaime', 'Joaquim', 'Judite', 'Júlio', 'Laura', 'Leandro', 'Leonor', 'Lídia', 'Lourenço', 'Lúcio', 'Luísa', 'Madalena', 'Mafalda', 'Manuela', 'Matias', 'Matilde', 'Mauro', 'Natália', 'Noémia', 'Norberto', 'Octávio', 'Olga', 'Olívia', 'Óscar', 'Otília', 'Pilar', 'Quitéria', 'Raquel', 'Raul', 'Rebeca', 'Romeu', 'Rosário', 'Salvador', 'Samuel', 'Sebastião', 'Silvana', 'Simão', 'Telmo', 'Teodoro', 'Tomé', 'Úrsula', 'Valentim', 'Valéria', 'Vera', 'Vicente', 'Violeta', 'Virgílio', 'Xavier', 'Yara', 'Zélia', 'Zita', 'Abel', 'Adelaide', 'Aires', 'Amadeu', 'Anselmo', 'Aurélio', 'Celeste', 'Crispim', 'Delfina', 'Elvira', 'Ernesto', 'Fabrício', 'Gervásio', 'Glória', 'Herculano', 'Hortense', 'Inácio', 'Leonel', 'Lucinda', 'Marcelo', 'Noel', 'Orlando', 'Palmira', 'Ricardina', 'Severino', 'Tarcísio', 'Ulisses', 'Vitorino', 'Zacarias']
+const ALIAS_LASTS = ['Albuquerque', 'Almada', 'Amaral', 'Arruda', 'Bacelar', 'Barreto', 'Bettencourt', 'Bivar', 'Brandão', 'Cabral', 'Caldeira', 'Calado', 'Câmara', 'Carmona', 'Castelo', 'Cerqueira', 'Cortês', 'Damasceno', 'Dantas', 'Drummond', 'Espinosa', 'Falcão', 'Fragoso', 'Frazão', 'Galvão', 'Garrido', 'Gouveia', 'Guedes', 'Jardim', 'Lacerda', 'Leitão', 'Loureiro', 'Macedo', 'Magalhães', 'Malheiro', 'Matoso', 'Medeiros', 'Menezes', 'Moniz', 'Nóbrega', 'Novais', 'Pacheco', 'Paiva', 'Palhares', 'Pimentel', 'Portela', 'Quaresma', 'Queirós', 'Rebelo', 'Resende', 'Sampaio', 'Saraiva', 'Seixas', 'Sequeira', 'Simas', 'Sottomayor', 'Valadares', 'Valente', 'Veloso', 'Viana', 'Vilaça', 'Zuzarte', 'Abrantes', 'Antas', 'Aragão', 'Arnaut', 'Baião', 'Belchior', 'Bulhões', 'Cardim', 'Couceiro', 'Faustino', 'Feijó', 'Gamboa', 'Godinho', 'Henriques', 'Lemos', 'Lobato', 'Mascarenhas', 'Meireles', 'Mesquita', 'Noronha', 'Pestana', 'Prates', 'Quintela', 'Rosado', 'Salgueiro', 'Serpa', 'Tamagnini', 'Tojal', 'Trindade', 'Varela', 'Vidal']
+function ensureAliases() {
+  const words = new Set(state.candidates.flatMap((c) => normalizeText(c.name).split(' ')))
+  const aliases = { ...(state.aliases ?? {}) }
+  for (const [id, a] of Object.entries(aliases)) if (words.has(normalizeText(a.first)) || words.has(normalizeText(a.last))) delete aliases[id]
+  const finalists = [...new Set(Object.values(state.finalists).flat())]
+  const shuffle = <T,>(list: T[]) => [...list].sort(() => Math.random() - 0.5)
+  for (const id of finalists) {
+    if (aliases[id]) continue
+    const usedF = new Set(Object.values(aliases).map((a) => normalizeText(a.first)))
+    const usedL = new Set(Object.values(aliases).map((a) => normalizeText(a.last)))
+    const n = Object.keys(aliases).length + 1
+    const first = shuffle(ALIAS_FIRSTS).find((x) => !words.has(normalizeText(x)) && !usedF.has(normalizeText(x))) ?? `Pessoa ${n}`
+    const last = shuffle(ALIAS_LASTS).find((x) => !words.has(normalizeText(x)) && !usedL.has(normalizeText(x))) ?? `N${n}`
+    aliases[id] = { token: crypto.getRandomValues(new Uint32Array(4)).join(''), first, last }
+  }
+  state.aliases = aliases
+  save()
+}
+/** Como no servidor (resolver_reach): categorias em conflito e as que podem entrar por causa de uma escolha. */
+function resolverReach(): string[] {
+  const reach = [...new Set(winnerIssues().map((i) => i.category_id))]
+  for (let i = 0; i < reach.length; i++)
+    for (const id of state.finalists[reach[i]] ?? [])
+      for (const c of votingCategories(2)) if (!reach.includes(c.id) && categoryWinners(c.id).winners.includes(id)) reach.push(c.id)
+  return reach
+}
 function superOverview(): SuperOverview {
   if (state.settings.results_published) return { ok: false, error: 'Os resultados já foram publicados.' }
   if (!phase2Closed()) return { ok: false, error: 'A 2ª fase ainda não terminou.' }
+  ensureAliases()
+  const al = state.aliases ?? {}
+  const reach = resolverReach()
   return {
     ok: true,
-    categories: votingCategories(2).map((c) => {
-      const w = categoryWinners(c.id)
-      return {
-        category_id: c.id,
-        name: c.name,
-        kind: kindOf(c),
-        decided: w.decided,
-        finalists: (state.finalists[c.id] ?? [])
-          .map((id) => ({ candidate_id: id, name: candidateName(id), votes: state.tallies[`2|${c.id}|${id}`] ?? 0, is_winner: w.winners.includes(id) }))
-          .sort((a, b) => b.votes - a.votes || a.name.localeCompare(b.name, 'pt')),
-      }
-    }),
-    issues: winnerIssues(),
-    secrets: activeCategories()
-      .filter((c) => kindOf(c) === 'secret')
-      .map((c) => ({ category_id: c.id, name: c.name, winner: c.secret_winner ?? null })),
+    categories: votingCategories(2)
+      .filter((c) => reach.includes(c.id))
+      .map((c) => {
+        const w = categoryWinners(c.id)
+        return {
+          category_id: c.id,
+          name: c.name,
+          kind: kindOf(c),
+          decided: w.decided,
+          finalists: (state.finalists[c.id] ?? [])
+            .map((id) => ({ token: al[id].token, name: `${al[id].first} ${al[id].last}`, votes: state.tallies[`2|${c.id}|${id}`] ?? 0, is_winner: w.winners.includes(id) }))
+            .sort((a, b) => b.votes - a.votes || a.name.localeCompare(b.name, 'pt')),
+        }
+      }),
+    issues: winnerIssues().map((i) => ({ kind: i.kind, category_id: i.category_id, token: i.candidate_id ? (al[i.candidate_id]?.token ?? null) : null })),
   }
 }
 
@@ -461,7 +495,14 @@ export function createDemoApi(): VotingApi {
             .map((id) => ({ id, v: state.tallies[`2|${cat.id}|${id}`] ?? 0 }))
             .sort((a, b) => b.v - a.v || candidateName(a.id).localeCompare(candidateName(b.id), 'pt'))
           const winners = categoryWinners(cat.id).winners
-          return { ...base, finalists: fins.map((f) => ({ candidate_id: f.id, name: candidateName(f.id), winner: winners.includes(f.id) })) }
+          // como no servidor: só os vencedores (nem votos, nem a ordem dos outros finalistas)
+          return {
+            ...base,
+            finalists: fins
+              .filter((f) => winners.includes(f.id))
+              .map((f) => ({ candidate_id: f.id, name: candidateName(f.id), winner: true }))
+              .sort((a, b) => a.name.localeCompare(b.name, 'pt')),
+          }
         }),
       }
     },
@@ -582,11 +623,18 @@ export function createDemoApi(): VotingApi {
               await delay(150)
               return superOverview()
             },
-            setWinner: async (categoryId, candidateId) => {
+            setWinner: async (categoryId, token) => {
               await delay(250)
               if (state.settings.results_published) return { ok: false, error: 'Os resultados já foram publicados: os vencedores já não podem ser mudados.' }
               if (!phase2Closed()) return { ok: false, error: 'A 2ª fase ainda não terminou.' }
               if (!votingCategories(2).some((c) => c.id === categoryId)) return { ok: false, error: 'Categoria inválida.' }
+              // como no servidor: a referência opaca é convertida na pessoa verdadeira
+              const candidateId = token === null ? null : (Object.entries(state.aliases ?? {}).find(([, a]) => a.token === token)?.[0] ?? '')
+              if (candidateId !== null && !(state.finalists[categoryId] ?? []).includes(candidateId))
+                return { ok: false, error: 'Esta pessoa não é finalista nesta categoria.' }
+              const w = categoryWinners(categoryId)
+              if (!resolverReach().includes(categoryId) && !w.decided && !(candidateId && w.winners.includes(candidateId)))
+                return { ok: false, error: 'Esta categoria não tem nenhuma situação a resolver.' }
               const winners = { ...(state.winners ?? {}) }
               if (candidateId === null) delete winners[categoryId]
               else {
@@ -607,6 +655,7 @@ export function createDemoApi(): VotingApi {
               const err = publishError(state.settings.gala_at)
               if (err) return { ok: false, error: err }
               state.settings = { ...state.settings, results_published: true }
+              state.aliases = {}
               if (!hasPhase2Votes() && state.settings.finalists_confirmed) simulatePhase2()
               state.phase = 'results'
               save()
@@ -640,6 +689,8 @@ export function createDemoApi(): VotingApi {
         )
           return { ok: false, error: 'As datas estão fora de ordem.' }
         // como no servidor: situações a resolver, prémios secretos, dia da gala e, por fim, só o SuperAdmin publica
+        if (patch.results_published === false && state.settings.results_published)
+          return { ok: false, error: 'Só o Super Admin tem permissão para ocultar os resultados.' }
         if (patch.results_published && !state.settings.results_published)
           return { ok: false, error: publishError(next.gala_at) ?? 'Só o Super Admin tem permissão para publicar os resultados.' }
         state.settings = next
@@ -654,11 +705,16 @@ export function createDemoApi(): VotingApi {
       },
 
       async resetVotes(phase, confirmation) {
+        // como no servidor: depois de publicar, ninguém apaga os votos
+        if (state.settings.results_published) return { ok: false, error: 'Os resultados já foram publicados: os votos já não podem ser apagados.' }
         if (confirmation !== 'APAGAR') return { ok: false, error: 'Confirmação inválida.' }
         for (const k of Object.keys(state.tallies)) if (k.startsWith(`${phase}|`)) delete state.tallies[k]
         for (const id of Object.keys(state.voted)) state.voted[id] = state.voted[id].filter((p) => p !== phase)
         // como no servidor: apagar os votos da 2ª fase apaga também as escolhas da pessoa de fora
-        if (phase === 2) state.winners = {}
+        if (phase === 2) {
+          state.winners = {}
+          state.aliases = {}
+        }
         save()
         return { ok: true }
       },
@@ -687,6 +743,19 @@ export function createDemoApi(): VotingApi {
         return { ok: true }
       },
       async saveCategory(c) {
+        // como no servidor: depois de publicar, as categorias ficam fechadas (só a ordem pode mudar)
+        if (state.settings.results_published) {
+          const old = c.id ? state.categories.find((x) => x.id === c.id) : undefined
+          const same =
+            old &&
+            c.name === old.name &&
+            (c.description ?? old.description) === old.description &&
+            (c.icon ?? old.icon) === old.icon &&
+            (c.active ?? old.active ?? true) === (old.active ?? true) &&
+            (c.kind ?? kindOf(old)) === kindOf(old) &&
+            (c.secret_winner === undefined || (c.secret_winner ?? null) === (old.secret_winner ?? null))
+          if (!same) return { ok: false, error: old ? 'Os resultados já foram publicados: as categorias já não podem ser alteradas.' : 'Os resultados já foram publicados: já não é possível criar categorias.' }
+        }
         // como no servidor (guard_categories): o que pode partir a votação fica bloqueado
         const s = state.settings
         const published = s.results_published
@@ -744,6 +813,7 @@ export function createDemoApi(): VotingApi {
         return { ok: true, id }
       },
       async deleteCategory(id) {
+        if (state.settings.results_published) return { ok: false, error: 'Os resultados já foram publicados: as categorias já não podem ser alteradas.' }
         const cat = state.categories.find((c) => c.id === id)
         if (cat && kindOf(cat) === 'secret' && state.settings.results_published)
           return { ok: false, error: 'Os resultados já foram publicados: os prémios secretos já não podem ser alterados.' }
@@ -761,6 +831,7 @@ export function createDemoApi(): VotingApi {
         return [...state.candidates].sort((a, b) => a.name.localeCompare(b.name, 'pt'))
       },
       async saveCandidate(c) {
+        if (state.settings.results_published) return { ok: false, error: 'Os resultados já foram publicados: os candidatos já não podem ser alterados.' }
         const name = c.name.trim().replace(/\s+/g, ' ')
         const dup = state.candidates.find((x) => normalizeText(x.name) === normalizeText(name) && x.id !== c.id)
         if (dup) return { ok: false, error: 'Já existe um registo com esse valor.' }
@@ -770,6 +841,7 @@ export function createDemoApi(): VotingApi {
         return { ok: true }
       },
       async deleteCandidate(id) {
+        if (state.settings.results_published) return { ok: false, error: 'Os resultados já foram publicados: os candidatos já não podem ser alterados.' }
         if (Object.keys(state.tallies).some((k) => k.endsWith(`|${id}`))) {
           return { ok: false, error: 'Não é possível apagar: existem votos associados. Desative em vez de apagar.' }
         }
@@ -778,6 +850,7 @@ export function createDemoApi(): VotingApi {
         return { ok: true }
       },
       async importCandidates(names) {
+        if (state.settings.results_published) return { inserted: 0, skipped: names.length }
         let inserted = 0
         const seen = new Set(state.candidates.map((c) => normalizeText(c.name)))
         for (const raw of names) {
