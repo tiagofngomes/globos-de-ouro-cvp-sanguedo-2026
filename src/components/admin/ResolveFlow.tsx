@@ -293,6 +293,20 @@ function ResolveBoard({ sections, cats, onApply }: { sections: Section[]; cats: 
   })
   const allBlocks = layout.flatMap((l) => l.blocks)
 
+  // um quadro que desaparece esquece a escolha feita nele: se voltar a aparecer, começa do zero
+  // (com quem está à frente pelos votos) e quem resolve tem de decidir outra vez
+  const shownKey = allBlocks.map((c) => c.category_id).join()
+  useEffect(() => {
+    const shown = new Set(shownKey.split(','))
+    setSel((x) => {
+      const gone = Object.keys(x).filter((k) => !shown.has(k))
+      if (!gone.length) return x
+      const next = { ...x }
+      for (const k of gone) delete next[k]
+      return next
+    })
+  }, [shownKey])
+
   // quem está escolhido em mais do que um bloco (em qualquer cartão)
   const count = new Map<string, string[]>()
   for (const c of allBlocks) {
