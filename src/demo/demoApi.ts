@@ -339,7 +339,12 @@ function superOverview(): SuperOverview {
           kind: kindOf(c),
           decided: w.decided,
           finalists: (state.finalists[c.id] ?? [])
-            .map((id) => ({ token: al[id].token, name: `${al[id].first} ${al[id].last}`, votes: state.tallies[`2|${c.id}|${id}`] ?? 0, is_winner: w.winners.includes(id) }))
+            .map((id) => ({
+              token: al[id].token,
+              name: state.candidates.find((x) => x.id === id)?.name ?? '?',
+              votes: state.tallies[`2|${c.id}|${id}`] ?? 0,
+              is_winner: w.winners.includes(id),
+            }))
             .sort((a, b) => b.votes - a.votes || a.name.localeCompare(b.name, 'pt')),
         }
       }),

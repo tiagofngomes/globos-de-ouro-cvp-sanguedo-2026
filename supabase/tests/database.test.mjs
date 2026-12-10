@@ -601,10 +601,10 @@ ok((await val(`select public.is_superadmin()`)) === true, 'SuperAdmin reconhecid
 let so = await val(`select public.superadmin_overview()`)
 const kindsOf = (o) => o.issues.map((i) => i.kind).sort().join(',')
 ok(so.ok === true && kindsOf(so) === 'multi,multi,tie', `SuperAdmin vê o empate e a pessoa repetida (${kindsOf(so)})`)
-// ---- proteção de identidade: o ecrã do Super Admin nunca recebe nomes nem ids verdadeiros
+// ---- ecrã do Super Admin: nomes verdadeiros; a escolha é pela referência opaca (nunca pelo id)
 {
   const json = JSON.stringify(so)
-  ok(!cands.some((c) => json.includes(c.name) || json.includes(c.id)), 'o ecrã do Super Admin não recebe nenhum nome nem id verdadeiro')
+  ok(!cands.some((c) => json.includes(c.id)), 'o ecrã do Super Admin não recebe nenhum id verdadeiro')
   await asSuper()
   const al = (await db.query(`select first_name, last_name from public.resolver_aliases`)).rows
   const nFin = await val(`select count(distinct candidate_id)::int from public.finalists`)
@@ -613,10 +613,15 @@ ok(so.ok === true && kindsOf(so) === 'multi,multi,tie', `SuperAdmin vê o empate
   ok(al.length === nFin, `todos os finalistas recebem logo um nome de substituição (${al.length} de ${nFin})`)
   ok(al.every((a) => !words.has(norm(a.first_name)) && !words.has(norm(a.last_name))), 'nenhuma palavra dos nomes de substituição existe nos nomes verdadeiros')
   ok(new Set(al.map((a) => a.first_name)).size === al.length && new Set(al.map((a) => a.last_name)).size === al.length, 'nenhum primeiro nome nem apelido se repete')
-  ok(so.categories.flatMap((k) => k.finalists).every((f) => /^\S+ \S+$/.test(f.name)), 'cada nome de substituição tem primeiro nome e apelido')
+  {
+    const shownNames = so.categories.flatMap((k) => k.finalists.map((f) => f.name))
+    const aliasNames = new Set(al.map((a) => `${a.first_name} ${a.last_name}`))
+    ok(shownNames.length > 0 && shownNames.every((n) => cands.some((c) => c.name === n)) && !shownNames.some((n) => aliasNames.has(n)),
+      'o ecrã do Super Admin mostra os nomes verdadeiros (nunca os de substituição)')
+  }
   const again = await val(`select public.superadmin_overview()`)
   const names = (o) => JSON.stringify(o.categories.flatMap((k) => k.finalists.map((f) => f.token + f.name)).sort())
-  ok(names(again) === names(so), 'sair e voltar a entrar: os mesmos nomes de substituição')
+  ok(names(again) === names(so), 'sair e voltar a entrar: as mesmas referências e os mesmos nomes')
   {
     // um candidato verdadeiro com uma palavra igual a um nome de substituição: esse nome é trocado sozinho
     await asSuper()
@@ -656,11 +661,11 @@ ok(so.ok === true && kindsOf(so) === 'multi,multi' && so.categories.find((k) => 
 // conflito em cascata: em q, sobe alguém que já ganha outra categoria → aviso logo, e essa categoria já vinha no ecrã
 const cascadeCat = Object.keys(otherWinner).find((c) => sel3[q].includes(otherWinner[c]))
 if (cascadeCat) {
-  ok(so.categories.some((k) => k.category_id === cascadeCat), 'a categoria que pode entrar por cascata já vem no ecrã (com nomes de substituição)')
+  ok(so.categories.some((k) => k.category_id === cascadeCat), 'a categoria que pode entrar por cascata já vem no ecrã')
   const tC = await tokOf(otherWinner[cascadeCat], superId)
   so = await val(`select public.superadmin_set_winner($1, $2)`, [q, tC])
   ok(so.issues.length === 2 && so.issues.every((i) => i.kind === 'multi' && i.token === tC), 'cascata: quem sobe e já ganha outra categoria é sinalizado logo')
-  ok(!cands.some((c) => JSON.stringify(so).includes(c.name)), 'cascata: continua sem nenhum nome verdadeiro')
+  ok(!cands.some((c) => JSON.stringify(so).includes(c.id)), 'cascata: continua sem nenhum id verdadeiro')
 }
 const tQ2 = await tokOf(qSecond, superId)
 so = await val(`select public.superadmin_set_winner($1, $2)`, [q, tQ2])

@@ -159,8 +159,8 @@ export interface WinnerIssue {
 
 /**
  * Ecrã do Super Admin: só as categorias com situação a resolver (e as que podem entrar por causa
- * de uma escolha), com os votos verdadeiros mas com nomes de substituição: o servidor nunca envia
- * os nomes nem os ids verdadeiros.
+ * de uma escolha), com os votos e os nomes verdadeiros. O servidor nunca envia os ids verdadeiros:
+ * a escolha é feita pela referência opaca (token).
  */
 export interface SuperOverview {
   ok: boolean
@@ -171,7 +171,7 @@ export interface SuperOverview {
     kind: CategoryKind
     /** a pessoa de fora já escolheu o vencedor desta categoria */
     decided: boolean
-    /** do mais votado para o menos votado; token = referência opaca, name = nome de substituição */
+    /** do mais votado para o menos votado; token = referência opaca, name = nome verdadeiro */
     finalists: Array<{ token: string; name: string; votes: number; is_winner: boolean }>
   }>
   issues?: WinnerIssue[]

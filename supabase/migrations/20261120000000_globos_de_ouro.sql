@@ -210,9 +210,9 @@ create trigger guard_published_candidates
   before insert or update or delete on public.candidates
   for each row execute function public.guard_published_candidates();
 
--- Proteção de identidade no ecrã do Super Admin: cada finalista tem um nome de substituição
--- (primeiro nome e apelido, sem nada em comum com os nomes verdadeiros) e uma referência
--- opaca. A correspondência só existe aqui; o site não lhe tem acesso.
+-- Referência opaca de cada finalista no ecrã do Super Admin (é por ela que se escolhe o
+-- vencedor, nunca pelo id). O ecrã mostra os nomes verdadeiros; o nome de substituição
+-- (first_name, last_name) já não aparece em lado nenhum.
 create table if not exists public.resolver_aliases (
   candidate_id uuid primary key references public.candidates (id) on delete cascade,
   token        text not null unique,
@@ -1047,9 +1047,9 @@ as $$
 $$;
 
 -- Ecrã do Super Admin: só as categorias com situação a resolver e as que podem entrar por
--- causa de uma escolha, com os votos verdadeiros mas SEM nomes verdadeiros: cada pessoa
--- aparece com o seu nome de substituição e uma referência opaca. Só depois do fecho da 2ª
--- fase e antes da publicação.
+-- causa de uma escolha, com os votos e os nomes verdadeiros. A escolha é feita pela
+-- referência opaca de cada pessoa (nunca pelo id). Só depois do fecho da 2ª fase e antes
+-- da publicação.
 create or replace function public.superadmin_overview()
 returns jsonb
 language plpgsql
@@ -1074,11 +1074,12 @@ begin
       select jsonb_agg(jsonb_build_object(
                'category_id', k.id, 'name', k.name, 'kind', k.kind,
                'decided', exists (select 1 from public.finalists f where f.category_id = k.id and f.declared_winner),
-               'finalists', (select coalesce(jsonb_agg(jsonb_build_object('token', a.token, 'name', a.first_name || ' ' || a.last_name,
+               'finalists', (select coalesce(jsonb_agg(jsonb_build_object('token', a.token, 'name', c.name,
                                                                           'votes', w.votes, 'is_winner', w.is_winner)
-                                                       order by w.votes desc, a.first_name), '[]'::jsonb)
+                                                       order by w.votes desc, c.name), '[]'::jsonb)
                                from public.category_winners() w
                                join public.resolver_aliases a on a.candidate_id = w.candidate_id
+                               join public.candidates c on c.id = w.candidate_id
                               where w.category_id = k.id))
              order by public.category_group(k.kind), k.sort_order)
         from public.categories k
